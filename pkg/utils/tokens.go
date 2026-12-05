@@ -16,6 +16,8 @@
 
 package utils
 
+import "context"
+
 type Token struct {
 	tokens chan struct{}
 }
@@ -28,6 +30,18 @@ func NewToken(size int) *Token {
 
 func (t *Token) Get() {
 	t.tokens <- struct{}{}
+}
+
+func (t *Token) GetWithContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case t.tokens <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (t *Token) Put() {
