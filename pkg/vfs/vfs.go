@@ -301,7 +301,7 @@ func NewCachefs(conf *Config, m cachefsmeta.MetaData, store chunk.Store,
 		Reuse:     conf.BufferReuse,
 		Prefault:  conf.BufferPrefault,
 		Memfd:     chunk.PageMemfd,
-	})
+	}, registerer)
 
 	go fs.prefetch()
 

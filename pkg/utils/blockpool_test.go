@@ -21,6 +21,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
@@ -136,16 +137,16 @@ func TestSetupBlockPool(t *testing.T) {
 		}
 	})
 
-	SetupBlockPool(nil)
+	SetupBlockPool(nil, nil)
 	require.False(t, GetBlockPoolStats().Enabled)
-	SetupBlockPool(&BlockPoolConfig{BlockSize: 4096, Reuse: true, Prefault: true})
+	SetupBlockPool(&BlockPoolConfig{BlockSize: 4096, Reuse: true, Prefault: true}, nil)
 	require.False(t, GetBlockPoolStats().Enabled)
-	SetupBlockPool(&BlockPoolConfig{Slots: 4, Reuse: true, Prefault: true})
+	SetupBlockPool(&BlockPoolConfig{Slots: 4, Reuse: true, Prefault: true}, nil)
 	require.False(t, GetBlockPoolStats().Enabled)
-	SetupBlockPool(&BlockPoolConfig{BlockSize: 4096, Slots: 4})
+	SetupBlockPool(&BlockPoolConfig{BlockSize: 4096, Slots: 4}, nil)
 	require.False(t, GetBlockPoolStats().Enabled)
 
-	SetupBlockPool(&BlockPoolConfig{BlockSize: 4096, Slots: 4, Reuse: true})
+	SetupBlockPool(&BlockPoolConfig{BlockSize: 4096, Slots: 4, Reuse: true}, nil)
 	p := blkPool.Load()
 	st := GetBlockPoolStats()
 	require.True(t, st.Enabled)
@@ -154,10 +155,43 @@ func TestSetupBlockPool(t *testing.T) {
 	require.Zero(t, st.Cached)
 	require.Zero(t, st.CachedBytes)
 
-	SetupBlockPool(nil)
+	SetupBlockPool(nil, nil)
 	require.Same(t, p, blkPool.Load())
-	SetupBlockPool(&BlockPoolConfig{BlockSize: 4096, Slots: 4})
+	SetupBlockPool(&BlockPoolConfig{BlockSize: 4096, Slots: 4}, nil)
 	require.Same(t, p, blkPool.Load())
+}
+
+func TestSetupBlockPoolRegistersMetrics(t *testing.T) {
+	old := blkPool.Swap(nil)
+	t.Cleanup(func() {
+		if p := blkPool.Swap(old); p != nil && p != old {
+			freeTestPoolSlots(p)
+		}
+	})
+
+	reg := prometheus.NewRegistry()
+	SetupBlockPool(&BlockPoolConfig{BlockSize: 4096, Slots: 2, Reuse: true}, reg)
+	// A registry that already holds the metrics must not make setup panic.
+	SetupBlockPool(&BlockPoolConfig{BlockSize: 4096, Slots: 2, Reuse: true}, reg)
+	SetupBlockPool(nil, nil)
+
+	names := map[string]bool{}
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		names[family.GetName()] = true
+	}
+	for _, name := range []string{
+		"block_pool_bytes",
+		"block_pool_reuse", "block_pool_reuse_bytes",
+		"block_pool_realloc", "block_pool_realloc_bytes",
+		"block_pool_prefault_blocks", "block_pool_prefault_bytes", "block_pool_prefault_fail",
+		"block_pool_prefault_skip_blocks", "block_pool_prefault_skip_bytes",
+		"block_pool_prefault_discard_blocks", "block_pool_prefault_discard_bytes",
+	} {
+		require.True(t, names[name], "metric %s is not registered", name)
+	}
+	require.Len(t, names, 12)
 }
 
 func TestBlockPoolSingleSlotPrefault(t *testing.T) {
@@ -170,7 +204,7 @@ func TestBlockPoolSingleSlotPrefault(t *testing.T) {
 		}
 	})
 
-	SetupBlockPool(&BlockPoolConfig{BlockSize: blockSize, Slots: 1, Reuse: true, Prefault: true})
+	SetupBlockPool(&BlockPoolConfig{BlockSize: blockSize, Slots: 1, Reuse: true, Prefault: true}, nil)
 	p := blkPool.Load()
 	require.NotNil(t, p)
 	require.NotNil(t, p.refillCh)
@@ -467,7 +501,7 @@ func TestBlockPoolPrefault(t *testing.T) {
 		}
 	})
 
-	SetupBlockPool(&BlockPoolConfig{BlockSize: blockSize, Slots: slots, Timeout: time.Second, Reuse: true, Prefault: true})
+	SetupBlockPool(&BlockPoolConfig{BlockSize: blockSize, Slots: slots, Timeout: time.Second, Reuse: true, Prefault: true}, nil)
 	p := blkPool.Load()
 
 	requireEventually(t, func() bool {
@@ -512,7 +546,7 @@ func TestBlockPoolPrefaultLowWaterHit(t *testing.T) {
 		}
 	})
 
-	SetupBlockPool(&BlockPoolConfig{BlockSize: blockSize, Slots: slots, Timeout: time.Second, Prefault: true})
+	SetupBlockPool(&BlockPoolConfig{BlockSize: blockSize, Slots: slots, Timeout: time.Second, Prefault: true}, nil)
 	requireEventually(t, func() bool { return GetBlockPoolStats().Cached == slots })
 	before := GetBlockPoolStats()
 
@@ -621,16 +655,16 @@ func TestBlockPoolRefillThresholdEnv(t *testing.T) {
 
 	t.Run("cap-derived default", func(t *testing.T) {
 		t.Setenv("CFS_BUFFER_PREFAULT_THRESHOLD", "")
-		SetupBlockPool(&BlockPoolConfig{BlockSize: 8, Slots: 1, Reuse: true})
+		SetupBlockPool(&BlockPoolConfig{BlockSize: 8, Slots: 1, Reuse: true}, nil)
 		require.Equal(t, 0, blkPool.Load().refillThreshold)
 
-		SetupBlockPool(&BlockPoolConfig{BlockSize: 8, Slots: 3, Reuse: true})
+		SetupBlockPool(&BlockPoolConfig{BlockSize: 8, Slots: 3, Reuse: true}, nil)
 		require.Equal(t, 1, blkPool.Load().refillThreshold)
 	})
 
 	t.Run("configured threshold controls refill", func(t *testing.T) {
 		t.Setenv("CFS_BUFFER_PREFAULT_THRESHOLD", "2")
-		SetupBlockPool(&BlockPoolConfig{BlockSize: 8, Slots: 4, Reuse: true})
+		SetupBlockPool(&BlockPoolConfig{BlockSize: 8, Slots: 4, Reuse: true}, nil)
 		p := blkPool.Load()
 		require.Equal(t, 2, p.refillThreshold)
 
@@ -654,15 +688,15 @@ func TestBlockPoolRefillThresholdEnv(t *testing.T) {
 
 	t.Run("zero and invalid values", func(t *testing.T) {
 		t.Setenv("CFS_BUFFER_PREFAULT_THRESHOLD", "0")
-		SetupBlockPool(&BlockPoolConfig{BlockSize: 8, Slots: 3, Reuse: true})
+		SetupBlockPool(&BlockPoolConfig{BlockSize: 8, Slots: 3, Reuse: true}, nil)
 		require.Zero(t, blkPool.Load().refillThreshold)
 
 		t.Setenv("CFS_BUFFER_PREFAULT_THRESHOLD", "invalid")
-		SetupBlockPool(&BlockPoolConfig{BlockSize: 8, Slots: 3, Reuse: true})
+		SetupBlockPool(&BlockPoolConfig{BlockSize: 8, Slots: 3, Reuse: true}, nil)
 		require.Equal(t, 1, blkPool.Load().refillThreshold)
 
 		t.Setenv("CFS_BUFFER_PREFAULT_THRESHOLD", "-1")
-		SetupBlockPool(&BlockPoolConfig{BlockSize: 8, Slots: 3, Reuse: true})
+		SetupBlockPool(&BlockPoolConfig{BlockSize: 8, Slots: 3, Reuse: true}, nil)
 		require.Equal(t, 1, blkPool.Load().refillThreshold)
 	})
 }

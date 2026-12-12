@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sys/unix"
 )
 
@@ -92,11 +93,13 @@ type BlockPoolConfig struct {
 }
 
 // SetupBlockPool installs the process-global block pool at startup. Slots caps
-// the shared ready-block capacity across mmap and memfd.
+// the shared ready-block capacity across mmap and memfd. The pool's metrics are
+// registered on reg when it is not nil; they read zero while the pool is disabled.
 //
 // A nil config, non-positive BlockSize or Slots, or both capabilities disabled
 // leaves the current pool unchanged. SetupBlockPool must be called once.
-func SetupBlockPool(conf *BlockPoolConfig) {
+func SetupBlockPool(conf *BlockPoolConfig, reg prometheus.Registerer) {
+	initBlockPoolMetrics(reg)
 	if conf == nil || conf.BlockSize <= 0 || conf.Slots <= 0 || (!conf.Reuse && !conf.Prefault) {
 		if conf == nil {
 			logger.Info("Block pool disabled (no configuration)")
@@ -138,6 +141,113 @@ func SetupBlockPool(conf *BlockPoolConfig) {
 	}
 	logger.Infof("Block pool enabled: %d slots of %d bytes, timeout %s, reuse=%v, prefault=%v, backing=%s",
 		conf.Slots, conf.BlockSize, conf.Timeout, conf.Reuse, conf.Prefault, backing)
+}
+
+func initBlockPoolMetrics(reg prometheus.Registerer) {
+	if reg == nil {
+		return
+	}
+	register := func(c prometheus.Collector) {
+		if err := reg.Register(c); err != nil {
+			logger.Warnf("Failed to register block pool metric: %v", err)
+		}
+	}
+	register(prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Name: "block_pool_bytes",
+			Help: "resident memory of idle warm blocks currently retained by the block pool",
+		},
+		func() float64 {
+			return float64(GetBlockPoolStats().CachedBytes)
+		}))
+	register(prometheus.NewCounterFunc(
+		prometheus.CounterOpts{
+			Name: "block_pool_reuse",
+			Help: "total block allocations served from the block pool",
+		},
+		func() float64 {
+			return float64(GetBlockPoolStats().ReuseCount)
+		}))
+	register(prometheus.NewCounterFunc(
+		prometheus.CounterOpts{
+			Name: "block_pool_reuse_bytes",
+			Help: "total bytes of block allocations served from the block pool",
+		},
+		func() float64 {
+			return float64(GetBlockPoolStats().ReuseBytes)
+		}))
+	register(prometheus.NewCounterFunc(
+		prometheus.CounterOpts{
+			Name: "block_pool_realloc",
+			Help: "total fresh block allocations due to block pool misses or asynchronous block allocation",
+		},
+		func() float64 {
+			return float64(GetBlockPoolStats().ReallocCount)
+		}))
+	register(prometheus.NewCounterFunc(
+		prometheus.CounterOpts{
+			Name: "block_pool_realloc_bytes",
+			Help: "total bytes of fresh block allocations due to block pool misses or asynchronous block allocation",
+		},
+		func() float64 {
+			return float64(GetBlockPoolStats().ReallocBytes)
+		}))
+	register(prometheus.NewCounterFunc(
+		prometheus.CounterOpts{
+			Name: "block_pool_prefault_blocks",
+			Help: "total blocks whose pages were prefaulted",
+		},
+		func() float64 {
+			return float64(GetBlockPoolStats().PrefaultBlocks)
+		}))
+	register(prometheus.NewCounterFunc(
+		prometheus.CounterOpts{
+			Name: "block_pool_prefault_bytes",
+			Help: "total bytes whose pages were prefaulted",
+		},
+		func() float64 {
+			return float64(GetBlockPoolStats().PrefaultBytes)
+		}))
+	register(prometheus.NewCounterFunc(
+		prometheus.CounterOpts{
+			Name: "block_pool_prefault_fail",
+			Help: "total failed block pool prefaults",
+		},
+		func() float64 {
+			return float64(GetBlockPoolStats().PrefaultFail)
+		}))
+	register(prometheus.NewCounterFunc(
+		prometheus.CounterOpts{
+			Name: "block_pool_prefault_skip_blocks",
+			Help: "total refill blocks discarded after allocation but before page population",
+		},
+		func() float64 {
+			return float64(GetBlockPoolStats().PrefaultSkipBlocks)
+		}))
+	register(prometheus.NewCounterFunc(
+		prometheus.CounterOpts{
+			Name: "block_pool_prefault_skip_bytes",
+			Help: "total refill bytes discarded after allocation but before page population",
+		},
+		func() float64 {
+			return float64(GetBlockPoolStats().PrefaultSkipBytes)
+		}))
+	register(prometheus.NewCounterFunc(
+		prometheus.CounterOpts{
+			Name: "block_pool_prefault_discard_blocks",
+			Help: "total prefaulted blocks discarded before entering the block pool",
+		},
+		func() float64 {
+			return float64(GetBlockPoolStats().PrefaultDiscardBlocks)
+		}))
+	register(prometheus.NewCounterFunc(
+		prometheus.CounterOpts{
+			Name: "block_pool_prefault_discard_bytes",
+			Help: "total prefaulted bytes discarded before entering the block pool",
+		},
+		func() float64 {
+			return float64(GetBlockPoolStats().PrefaultDiscardBytes)
+		}))
 }
 
 // poolSizeLocked returns ready blocks only; queued and active refill tokens are excluded.

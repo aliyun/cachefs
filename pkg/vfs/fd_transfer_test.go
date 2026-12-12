@@ -660,7 +660,7 @@ var exportTestPoolOnce sync.Once
 
 func enableExportTestPool() {
 	exportTestPoolOnce.Do(func() {
-		utils.SetupBlockPool(&utils.BlockPoolConfig{BlockSize: blockPoolTestSize, Slots: 8, Reuse: true, Memfd: true})
+		utils.SetupBlockPool(&utils.BlockPoolConfig{BlockSize: blockPoolTestSize, Slots: 8, Reuse: true, Memfd: true}, nil)
 	})
 }
 
