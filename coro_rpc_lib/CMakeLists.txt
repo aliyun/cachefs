@@ -13,6 +13,13 @@ endif()
 
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fPIC")
 
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # Go 1.26.11 rejects ELF objects with embedded linker options sections
+    # (Clang emits them for #pragma comment(lib, ...) autolink directives).
+    # Disable autolink so the resulting archive can be linked through cgo.
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-autolink")
+endif()
+
 option(ENABLE_TSAN "Enable thread sanitizer" OFF)
 option(ENABLE_ASAN "Enable address sanitizer" OFF)
 if (ENABLE_TSAN)
