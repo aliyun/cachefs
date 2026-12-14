@@ -1186,6 +1186,7 @@ func TestGenConf(t *testing.T) {
 		set.Bool("buffer-reuse", true, "")
 		set.Bool("buffer-prefault", true, "")
 		set.Int("buffer-timeout", 180, "")
+		set.Int("block-size", 4, "")
 		set.Int("prefetch", 3, "")
 		set.Int("prefetch-workers", 0, "")
 		set.String("preload", "", "")
@@ -1238,9 +1239,10 @@ func TestGenConf(t *testing.T) {
 		{"both disabled", map[string]interface{}{"buffer-reuse": false, "buffer-prefault": false}, false, false},
 	} {
 		t.Run("block pool "+tt.name, func(t *testing.T) {
-			cfg := genConf(mockCli(tt.params), mockMetaConf, mockStoreConf)
-			assert.Equal(t, tt.reuse, cfg.BufferReuse)
-			assert.Equal(t, tt.prefault, cfg.BufferPrefault)
+			storeCfg, err := genStoreConf(mockCli(tt.params), "/mnt/test")
+			assert.NoError(t, err)
+			assert.Equal(t, tt.reuse, storeCfg.BufferReuse)
+			assert.Equal(t, tt.prefault, storeCfg.BufferPrefault)
 		})
 	}
 
@@ -1322,49 +1324,6 @@ func TestGenConf(t *testing.T) {
 			wantCfg: &vfs.Config{
 				ApiSocket:    "/tmp/api.sock",
 				ShareReserve: 0, // default (12MiB) >= burstCap (8MiB) → reset to 0
-			},
-		},
-		{
-			name:      "default buffer size leaves the block pool disabled",
-			cliParams: map[string]interface{}{},
-			metaConf:  mockMetaConf,
-			storeConf: mockStoreConf,
-			wantCfg: &vfs.Config{
-				BlockPoolSize: 0,
-				BufferTimeout: 180,
-			},
-		},
-		{
-			name: "custom buffer size",
-			cliParams: map[string]interface{}{
-				"buffer-size": 500,
-			},
-			metaConf:  mockMetaConf,
-			storeConf: mockStoreConf,
-			wantCfg: &vfs.Config{
-				BlockPoolSize: 500 << 20,
-			},
-		},
-		{
-			name: "buffer size -1 clamped to zero",
-			cliParams: map[string]interface{}{
-				"buffer-size": -1,
-			},
-			metaConf:  mockMetaConf,
-			storeConf: mockStoreConf,
-			wantCfg: &vfs.Config{
-				BlockPoolSize: 0,
-			},
-		},
-		{
-			name: "custom buffer timeout",
-			cliParams: map[string]interface{}{
-				"buffer-timeout": 60,
-			},
-			metaConf:  mockMetaConf,
-			storeConf: mockStoreConf,
-			wantCfg: &vfs.Config{
-				BufferTimeout: 60,
 			},
 		},
 		{
@@ -1566,16 +1525,6 @@ func TestGenConf(t *testing.T) {
 				t.Errorf("ShareReserve: got %d want %d", cfg.ShareReserve, tt.wantCfg.ShareReserve)
 			}
 
-			// Checked unconditionally: 0 (pool disabled) is the default every other
-			// case expects, and is exactly the value worth pinning down.
-			if cfg.BlockPoolSize != tt.wantCfg.BlockPoolSize {
-				t.Errorf("BlockPoolSize: got %d want %d", cfg.BlockPoolSize, tt.wantCfg.BlockPoolSize)
-			}
-
-			if tt.wantCfg.BufferTimeout != 0 && cfg.BufferTimeout != tt.wantCfg.BufferTimeout {
-				t.Errorf("BufferTimeout: got %d want %d", cfg.BufferTimeout, tt.wantCfg.BufferTimeout)
-			}
-
 			if tt.wantCfg.Prefetch != 0 && cfg.Prefetch != tt.wantCfg.Prefetch {
 				t.Errorf("Prefetch: got %d want %d", cfg.Prefetch, tt.wantCfg.Prefetch)
 			}
@@ -1649,21 +1598,64 @@ func TestGenConf(t *testing.T) {
 	}
 }
 
-// TestGenConfNegativeBufferTimeout checks a negative --buffer-timeout is
-// clamped, so it cannot reach the pool as a negative duration and silently mean
-// "never reap". It stands apart from the table above, whose BufferTimeout check
-// skips a zero expectation - and zero is the whole point here.
-func TestGenConfNegativeBufferTimeout(t *testing.T) {
-	set := flag.NewFlagSet("test", flag.ContinueOnError)
-	set.Int("buffer-timeout", 180, "")
-	if err := set.Set("buffer-timeout", "-1"); err != nil {
-		t.Errorf("set buffer-timeout: %s", err)
-		return
+// TestGenStoreConfBlockPoolBuffer checks --buffer-size and --buffer-timeout
+// handling in genStoreConf: sizes are converted from MiB to bytes, and negative
+// values are clamped to zero so a negative timeout cannot reach the pool and
+// silently mean "never reap".
+func TestGenStoreConfBlockPoolBuffer(t *testing.T) {
+	tests := []struct {
+		name           string
+		params         map[string]string
+		wantPoolSize   int64
+		wantBufTimeout int
+	}{
+		{
+			name:           "default buffer size leaves the block pool disabled",
+			wantPoolSize:   0,
+			wantBufTimeout: 180,
+		},
+		{
+			name:           "custom buffer size",
+			params:         map[string]string{"buffer-size": "500"},
+			wantPoolSize:   500 << 20,
+			wantBufTimeout: 180,
+		},
+		{
+			name:           "buffer size -1 clamped to zero",
+			params:         map[string]string{"buffer-size": "-1"},
+			wantPoolSize:   0,
+			wantBufTimeout: 180,
+		},
+		{
+			name:           "custom buffer timeout",
+			params:         map[string]string{"buffer-timeout": "60"},
+			wantPoolSize:   0,
+			wantBufTimeout: 60,
+		},
+		{
+			name:           "negative buffer timeout clamped to zero",
+			params:         map[string]string{"buffer-timeout": "-1"},
+			wantPoolSize:   0,
+			wantBufTimeout: 0,
+		},
 	}
-	cfg := genConf(cli.NewContext(nil, set, nil),
-		&meta.MetaConfig{Name: "testfs", MountPoint: "/mnt/test", SourceDirs: []string{"/source"}, ReaddirTimeout: 30},
-		&chunk.StoreConfig{BlockSize: 4 << 20})
-	assert.Equal(t, 0, cfg.BufferTimeout)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			set := flag.NewFlagSet("test", flag.ContinueOnError)
+			set.Int("buffer-size", 0, "")
+			set.Int("buffer-timeout", 180, "")
+			set.Int("block-size", 4, "")
+			for k, v := range tt.params {
+				if err := set.Set(k, v); err != nil {
+					t.Fatalf("set %s: %s", k, err)
+				}
+			}
+			cfg, err := genStoreConf(cli.NewContext(nil, set, nil), "/mnt/test")
+			assert.NoError(t, err)
+			assert.Equal(t, tt.wantPoolSize, cfg.BlockPoolSize)
+			assert.Equal(t, tt.wantBufTimeout, cfg.BufferTimeout)
+		})
+	}
 }
 
 func TestValidateCacheConfig(t *testing.T) {

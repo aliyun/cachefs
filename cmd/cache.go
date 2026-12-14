@@ -334,6 +334,10 @@ func genStoreConf(c *cli.Context, cacheDir string) (*chunk.StoreConfig, error) {
 		BufferSize:         int64(c.Int("writeback-buffer")),
 		WritebackWorker:    c.Int("writeback-worker"),
 		ThpPolicy:          strings.ToLower(c.String("thp-policy")),
+		BlockPoolSize:      int64(c.Int("buffer-size")) << 20,
+		BufferReuse:        c.Bool("buffer-reuse"),
+		BufferPrefault:     c.Bool("buffer-prefault"),
+		BufferTimeout:      c.Int("buffer-timeout"),
 		FreeSpace:          float32(c.Float64("free-space-ratio")),
 		BlockSize:          uint32(c.Int("block-size")),
 		UploadLimit:        c.Int64("upload-limit") * transfer.MbtoB,
@@ -375,6 +379,12 @@ func genStoreConf(c *cli.Context, cacheDir string) (*chunk.StoreConfig, error) {
 			logger.Warnf("--rdma-group %q is set without --rdma-fallback-tcp; enabling TCP fallback automatically", cfg.RdmaGroup)
 			cfg.RdmaFallbackTcp = true
 		}
+	}
+	if cfg.BlockPoolSize < 0 {
+		cfg.BlockPoolSize = 0
+	}
+	if cfg.BufferTimeout < 0 {
+		cfg.BufferTimeout = 0
 	}
 	if c.IsSet("go-memlimit") {
 		if mib := c.Int64("go-memlimit"); mib <= 0 || mib > math.MaxInt64>>20 {
@@ -472,10 +482,6 @@ func genConf(c *cli.Context, metaConf *meta.MetaConfig, storeConf *chunk.StoreCo
 	cfg := &vfs.Config{
 		Meta:            metaConf,
 		Store:           storeConf,
-		BlockPoolSize:   int64(c.Int("buffer-size")) << 20,
-		BufferReuse:     c.Bool("buffer-reuse"),
-		BufferPrefault:  c.Bool("buffer-prefault"),
-		BufferTimeout:   c.Int("buffer-timeout"),
 		Prefetch:        uint32(c.Int("prefetch")),
 		PrefetchWorkers: uint32(c.Int("prefetch-workers")),
 		Preload:         strings.Fields(c.String("preload")), // only support paths w/o spaces
@@ -492,14 +498,6 @@ func genConf(c *cli.Context, metaConf *meta.MetaConfig, storeConf *chunk.StoreCo
 		DaemonSocket:   c.String("socket"),
 		SafeCacheKey:   !c.Bool("unsafe-cache-key"),
 		SourceDirectIO: c.Bool("source-direct-io"),
-	}
-	if cfg.BlockPoolSize < 0 {
-		cfg.BlockPoolSize = 0
-	}
-	// A negative timeout would silently mean "never reap", i.e. hold the whole pool
-	// resident forever; 0 says that explicitly.
-	if cfg.BufferTimeout < 0 {
-		cfg.BufferTimeout = 0
 	}
 	if !c.Bool("enable-api-server") {
 		cfg.ApiSocket = ""

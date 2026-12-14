@@ -218,6 +218,10 @@ type StoreConfig struct {
 	SourceID         string // Identify source uniquely, e.g. OSS bucket name; must not contain "/"
 	ThpPolicy        string
 	GoGc             utils.GoGcConfig
+	BlockPoolSize    int64 // bytes of idle warm blocks, from --buffer-size; 0 disables the pool
+	BufferReuse      bool
+	BufferPrefault   bool
+	BufferTimeout    int // seconds idle warm blocks are retained after the last allocation, 0 means no timeout
 	FreeSpace        float32
 	Cleanup          bool
 	CacheEviction    CleanupMode
@@ -456,6 +460,19 @@ func doNewStore(config *StoreConfig, rpc rpcsvc.RpcService, cacherootRpc rpcsvc.
 
 	// All THP policies set, now check if we should do madvise call for hugepage.
 	utils.SetupMadvise()
+
+	poolSlots := 0
+	if config.BlockSize > 0 {
+		poolSlots = int(config.BlockPoolSize / int64(config.BlockSize))
+	}
+	utils.SetupBlockPool(&utils.BlockPoolConfig{
+		BlockSize: int(config.BlockSize),
+		Slots:     poolSlots,
+		Timeout:   time.Duration(config.BufferTimeout) * time.Second,
+		Reuse:     config.BufferReuse,
+		Prefault:  config.BufferPrefault,
+		Memfd:     PageMemfd,
+	}, reg)
 
 	initBurstSizes(config)
 
