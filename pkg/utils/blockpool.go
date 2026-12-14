@@ -54,6 +54,8 @@ type blockPool struct {
 	timeout   time.Duration // request inactivity before the warm reserve is released
 	reuse     bool
 
+	numaMode int // mbind mode; mpolDefault means no binding
+
 	mmapS  []blockSlot // mmap stack (slot.fd < 0)
 	memfdS []blockSlot // memfd stack
 
@@ -84,12 +86,13 @@ type blockPool struct {
 
 // BlockPoolConfig configures the process-global block pool.
 type BlockPoolConfig struct {
-	BlockSize int
-	Slots     int
-	Timeout   time.Duration
-	Reuse     bool
-	Prefault  bool
-	Memfd     bool
+	BlockSize  int
+	Slots      int
+	Timeout    time.Duration
+	Reuse      bool
+	Prefault   bool
+	Memfd      bool
+	NumaPolicy string // "auto", "interleave", or "preferred"
 }
 
 // SetupBlockPool installs the process-global block pool at startup. Slots caps
@@ -115,8 +118,21 @@ func SetupBlockPool(conf *BlockPoolConfig, reg prometheus.Registerer) {
 		cap:       conf.Slots,
 		timeout:   conf.Timeout,
 		reuse:     conf.Reuse,
+		numaMode:  mpolDefault,
 	}
 	p.refillThreshold = GetEnvInt("CFS_BUFFER_PREFAULT_THRESHOLD", min(1, p.cap/2), 0)
+
+	if conf.NumaPolicy != "" && conf.NumaPolicy != NumaPolicyAuto {
+		mode := resolveNumaMode(conf.NumaPolicy)
+		if mode == mpolDefault {
+			logger.Warnf("Unknown NUMA policy %q, skipped", conf.NumaPolicy)
+		} else if err := probeNumaPolicy(mode); err != nil {
+			logger.Warnf("NUMA policy %s not supported: %s, disabled", conf.NumaPolicy, err)
+		} else {
+			p.numaMode = mode
+			logger.Infof("NUMA policy %s enabled", conf.NumaPolicy)
+		}
+	}
 
 	if conf.Prefault {
 		p.refillCh = make(chan struct{}, p.cap)
@@ -297,6 +313,17 @@ func (p *blockPool) push(buf []byte, fd int) bool {
 	return true
 }
 
+// bindNuma applies the pool's NUMA policy to a freshly allocated buffer.
+// Failures are logged but do not prevent the buffer from being used.
+func (p *blockPool) bindNuma(buf []byte) {
+	if p.numaMode == mpolDefault || buf == nil {
+		return
+	}
+	if err := mbindBuffer(buf, p.numaMode); err != nil {
+		logger.Warnf("mbind %d bytes: %s", len(buf), err)
+	}
+}
+
 // recordRealloc records a successful request-path raw mapping. Failed mmap or
 // memfd allocations deliberately do not contribute to realloc metrics.
 func (p *blockPool) recordRealloc() {
@@ -364,6 +391,9 @@ func (p *blockPool) refillWorker(memfd bool) {
 			buf, fd, err = rawMemfdAlloc(p.blockSize)
 		} else {
 			buf, err = rawMalloc(p.blockSize)
+		}
+		if err == nil {
+			p.bindNuma(buf)
 		}
 		slot := blockSlot{buf: buf, fd: fd}
 		if err == nil {

@@ -338,6 +338,7 @@ func genStoreConf(c *cli.Context, cacheDir string) (*chunk.StoreConfig, error) {
 		BufferReuse:        c.Bool("buffer-reuse"),
 		BufferPrefault:     c.Bool("buffer-prefault"),
 		BufferTimeout:      c.Int("buffer-timeout"),
+		BufferNumaPolicy:   strings.ToLower(c.String("buffer-numa-policy")),
 		FreeSpace:          float32(c.Float64("free-space-ratio")),
 		BlockSize:          uint32(c.Int("block-size")),
 		UploadLimit:        c.Int64("upload-limit") * transfer.MbtoB,
@@ -385,6 +386,12 @@ func genStoreConf(c *cli.Context, cacheDir string) (*chunk.StoreConfig, error) {
 	}
 	if cfg.BufferTimeout < 0 {
 		cfg.BufferTimeout = 0
+	}
+	switch cfg.BufferNumaPolicy {
+	case "", utils.NumaPolicyAuto, utils.NumaPolicyInterleave, utils.NumaPolicyPreferred:
+	default:
+		logger.Warnf("Invalid --buffer-numa-policy %q, using auto", cfg.BufferNumaPolicy)
+		cfg.BufferNumaPolicy = utils.NumaPolicyAuto
 	}
 	if c.IsSet("go-memlimit") {
 		if mib := c.Int64("go-memlimit"); mib <= 0 || mib > math.MaxInt64>>20 {
