@@ -350,6 +350,12 @@ func blockPoolFlags() []cli.Flag {
 			Value: 30,
 			Usage: "seconds idle warm blocks are retained after the last allocation, 0 means no timeout",
 		},
+		&cli.StringFlag{
+			Name:    "buffer-numa-policy",
+			Value:   "auto",
+			EnvVars: []string{"CFS_BUFFER_NUMA_POLICY"},
+			Usage:   "NUMA memory policy for block pool allocations: auto (no binding), interleave (spread across nodes), preferred (local node first)",
+		},
 	}
 }
 

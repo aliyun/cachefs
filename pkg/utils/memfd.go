@@ -134,6 +134,7 @@ func MemfdAlloc(name string, size int) (*Memfd, error) {
 			return nil, err
 		}
 		p.recordRealloc()
+		p.bindNuma(buf)
 		return &Memfd{Name: name, Fd: fd, data: buf}, nil
 	}
 	buf, fd, err := rawMemfdAlloc(size)

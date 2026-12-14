@@ -292,12 +292,13 @@ func NewCachefs(conf *Config, m cachefsmeta.MetaData, store chunk.Store,
 			poolSlots = int(conf.Store.BlockPoolSize / int64(conf.Store.BlockSize))
 		}
 		utils.SetupBlockPool(&utils.BlockPoolConfig{
-			BlockSize: int(conf.Store.BlockSize),
-			Slots:     poolSlots,
-			Timeout:   time.Duration(conf.Store.BufferTimeout) * time.Second,
-			Reuse:     conf.Store.BufferReuse,
-			Prefault:  conf.Store.BufferPrefault,
-			Memfd:     chunk.PageMemfd,
+			BlockSize:  int(conf.Store.BlockSize),
+			Slots:      poolSlots,
+			Timeout:    time.Duration(conf.Store.BufferTimeout) * time.Second,
+			Reuse:      conf.Store.BufferReuse,
+			Prefault:   conf.Store.BufferPrefault,
+			Memfd:      chunk.PageMemfd,
+			NumaPolicy: conf.Store.BufferNumaPolicy,
 		}, registerer)
 	}
 

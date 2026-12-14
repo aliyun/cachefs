@@ -221,7 +221,8 @@ type StoreConfig struct {
 	BlockPoolSize    int64 // bytes of idle warm blocks, from --buffer-size; 0 disables the pool
 	BufferReuse      bool
 	BufferPrefault   bool
-	BufferTimeout    int // seconds idle warm blocks are retained after the last allocation, 0 means no timeout
+	BufferTimeout    int    // seconds idle warm blocks are retained after the last allocation, 0 means no timeout
+	BufferNumaPolicy string // NUMA memory policy for block pool allocations: auto, interleave, preferred
 	FreeSpace        float32
 	Cleanup          bool
 	CacheEviction    CleanupMode
@@ -466,12 +467,13 @@ func doNewStore(config *StoreConfig, rpc rpcsvc.RpcService, cacherootRpc rpcsvc.
 		poolSlots = int(config.BlockPoolSize / int64(config.BlockSize))
 	}
 	utils.SetupBlockPool(&utils.BlockPoolConfig{
-		BlockSize: int(config.BlockSize),
-		Slots:     poolSlots,
-		Timeout:   time.Duration(config.BufferTimeout) * time.Second,
-		Reuse:     config.BufferReuse,
-		Prefault:  config.BufferPrefault,
-		Memfd:     PageMemfd,
+		BlockSize:  int(config.BlockSize),
+		Slots:      poolSlots,
+		Timeout:    time.Duration(config.BufferTimeout) * time.Second,
+		Reuse:      config.BufferReuse,
+		Prefault:   config.BufferPrefault,
+		Memfd:      PageMemfd,
+		NumaPolicy: config.BufferNumaPolicy,
 	}, reg)
 
 	initBurstSizes(config)

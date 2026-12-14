@@ -84,6 +84,7 @@ func Malloc(size int) ([]byte, error) {
 		b, err := rawMalloc(size)
 		if err == nil {
 			p.recordRealloc()
+			p.bindNuma(b)
 		}
 		return b, err
 	}
