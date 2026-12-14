@@ -160,10 +160,6 @@ type Config struct {
 	Meta            *cachefsmeta.MetaConfig
 	Store           *chunk.StoreConfig
 	ShareReserve    int64 // bytes of burst cache reserved for regular read traffic, unavailable to the mmap API (GetFileChunks)
-	BlockPoolSize   int64 // bytes of idle warm blocks, from --buffer-size; 0 disables the pool
-	BufferReuse     bool
-	BufferPrefault  bool
-	BufferTimeout   int // seconds idle warm blocks are retained after the last allocation, 0 means no timeout
 	AttrTimeout     time.Duration
 	EntryTimeout    time.Duration
 	DirEntryTimeout time.Duration
@@ -288,20 +284,22 @@ func NewCachefs(conf *Config, m cachefsmeta.MetaData, store chunk.Store,
 
 		// All THP policies set, now check if we should do madvise call for hugepage.
 		utils.SetupMadvise()
-	}
 
-	poolSlots := 0
-	if conf.Store.BlockSize > 0 {
-		poolSlots = int(conf.BlockPoolSize / int64(conf.Store.BlockSize))
+		// Fuse-layer mode has no store, so the block pool is set up here instead
+		// of in doNewStore.
+		poolSlots := 0
+		if conf.Store.BlockSize > 0 {
+			poolSlots = int(conf.Store.BlockPoolSize / int64(conf.Store.BlockSize))
+		}
+		utils.SetupBlockPool(&utils.BlockPoolConfig{
+			BlockSize: int(conf.Store.BlockSize),
+			Slots:     poolSlots,
+			Timeout:   time.Duration(conf.Store.BufferTimeout) * time.Second,
+			Reuse:     conf.Store.BufferReuse,
+			Prefault:  conf.Store.BufferPrefault,
+			Memfd:     chunk.PageMemfd,
+		}, registerer)
 	}
-	utils.SetupBlockPool(&utils.BlockPoolConfig{
-		BlockSize: int(conf.Store.BlockSize),
-		Slots:     poolSlots,
-		Timeout:   time.Duration(conf.BufferTimeout) * time.Second,
-		Reuse:     conf.BufferReuse,
-		Prefault:  conf.BufferPrefault,
-		Memfd:     chunk.PageMemfd,
-	}, registerer)
 
 	go fs.prefetch()
 

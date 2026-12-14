@@ -326,8 +326,35 @@ func commonFlags() []cli.Flag {
 	}
 }
 
-func cacheFlags() []cli.Flag {
+func blockPoolFlags() []cli.Flag {
 	return []cli.Flag{
+		&cli.IntFlag{
+			Name:  "buffer-size",
+			Value: 0,
+			Usage: "total size in MB of idle warm blocks, rounded down to whole blocks, 0 disables the block pool",
+		},
+		&cli.BoolFlag{
+			Name:    "buffer-reuse",
+			Value:   true,
+			EnvVars: []string{"CFS_BUFFER_REUSE"},
+			Usage:   "reuse released blocks in the block pool",
+		},
+		&cli.BoolFlag{
+			Name:    "buffer-prefault",
+			Value:   true,
+			EnvVars: []string{"CFS_BUFFER_PREFAULT"},
+			Usage:   "asynchronously preallocate and prefault idle blocks",
+		},
+		&cli.IntFlag{
+			Name:  "buffer-timeout",
+			Value: 30,
+			Usage: "seconds idle warm blocks are retained after the last allocation, 0 means no timeout",
+		},
+	}
+}
+
+func cacheFlags() []cli.Flag {
+	return append(blockPoolFlags(), []cli.Flag{
 		&cli.StringFlag{
 			Name:  "log",
 			Value: path.Join(defaultLogDir(), "cachefs.log"),
@@ -438,28 +465,6 @@ func cacheFlags() []cli.Flag {
 			Usage: "reserved burst cache in MiB for regular read traffic, not available to vfs API path; default to prefetch x block size, 0 means no reservation.",
 		},
 		&cli.IntFlag{
-			Name:  "buffer-size",
-			Value: 0,
-			Usage: "total size in MB of idle warm blocks, rounded down to whole blocks, 0 disables the block pool",
-		},
-		&cli.BoolFlag{
-			Name:    "buffer-reuse",
-			Value:   true,
-			EnvVars: []string{"CFS_BUFFER_REUSE"},
-			Usage:   "reuse released blocks in the block pool",
-		},
-		&cli.BoolFlag{
-			Name:    "buffer-prefault",
-			Value:   true,
-			EnvVars: []string{"CFS_BUFFER_PREFAULT"},
-			Usage:   "asynchronously preallocate and prefault idle blocks",
-		},
-		&cli.IntFlag{
-			Name:  "buffer-timeout",
-			Value: 30,
-			Usage: "seconds idle warm blocks are retained after the last allocation, 0 means no timeout",
-		},
-		&cli.IntFlag{
 			Name:  "readdir-cache",
 			Value: -1,
 			Usage: "readdir cache timeout in seconds, -1 means no timeout",
@@ -506,11 +511,11 @@ func cacheFlags() []cli.Flag {
 			Name:  "source-id",
 			Usage: "Name that identifies an source uniquely, e.g. an OSS bucket name, cachefsd uses this ID to separate cached data, cachefs fuse mounts with the same source ID share the same set of cache. Must not contain \"/\"",
 		},
-	}
+	}...)
 }
 
 func daemonFlags() []cli.Flag {
-	return []cli.Flag{
+	return append(blockPoolFlags(), []cli.Flag{
 		&cli.StringFlag{
 			Name:  "log",
 			Value: path.Join(defaultLogDir(), "cachefsd.log"),
@@ -521,5 +526,5 @@ func daemonFlags() []cli.Flag {
 			Value: defaultSocketPath,
 			Usage: "Unix domain socket path to listen on",
 		},
-	}
+	}...)
 }

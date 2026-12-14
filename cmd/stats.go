@@ -107,7 +107,7 @@ func statsAction(ctx *cli.Context) error {
 			cfsCfg := vfs.Config{}
 			if err := json.Unmarshal(contents, &cfsCfg); err == nil && cfsCfg.Store != nil {
 				watcher.MemoryCache = cfsCfg.Store.IsMemoryBackend()
-				watcher.Prefault = cfsCfg.BufferPrefault
+				watcher.Prefault = cfsCfg.Store.BufferPrefault
 			}
 		}
 		watcher.BuildCacheSchema(schema, ctx.Uint("verbosity"))
