@@ -70,6 +70,11 @@ type RpcConfig struct {
 
 	// Address RPC service listens on, in IP:port format
 	Addr string
+
+	// Loopback also listens on 127.0.0.1 and [::1] with the same port as Addr,
+	// so local clients can use localhost or 127.0.0.1 to reach the service.
+	// Bind failures are logged and ignored.
+	Loopback bool
 }
 
 type RpcService interface {
@@ -90,8 +95,9 @@ type rpcService struct {
 	sync.Mutex
 	config *RpcConfig
 
-	grpcServer *grpc.Server
-	listener   net.Listener
+	grpcServer        *grpc.Server
+	listener          net.Listener
+	loopbackListeners []net.Listener
 }
 
 func NewRpcService(cfg *RpcConfig) (RpcService, error) {
@@ -109,6 +115,10 @@ func NewRpcService(cfg *RpcConfig) (RpcService, error) {
 		return nil, fmt.Errorf("Listen on \"%s\" failed: %v", cfg.Addr, err)
 	}
 	svc.listener = rpcListener
+
+	if cfg.Loopback {
+		svc.loopbackListeners = listenLoopback(rpcListener.Addr())
+	}
 	opts := []grpc.ServerOption{
 		grpc.UnaryInterceptor(grpc_validator.UnaryServerInterceptor()),
 		grpc.RecvBufferPool(SharedBufferPool),
@@ -136,25 +146,23 @@ func (r *rpcService) Addr() string {
 }
 
 func (r *rpcService) Serve() {
-	// Snapshot the server and listener under the lock: Stop() nils both, and a Serve()
-	// goroutine still waiting to run would otherwise dereference nil.
+	// Snapshot the server and listeners under the lock: Stop() nils them, and a
+	// Serve() goroutine still waiting to run would otherwise dereference nil.
 	r.Lock()
-	server, listener := r.grpcServer, r.listener
+	server, listener, loopbackListeners := r.grpcServer, r.listener, r.loopbackListeners
 	r.Unlock()
 	if server == nil || listener == nil {
 		return
 	}
-	go func() {
-		// Use the listener's bound address, not the configured one, so a
-		// config like "127.0.0.1:0" logs the actual port.
-		logger.Infof("Serving RPC service on %s", listener.Addr().String())
 
-		// Serve returns ErrServerStopped when called after Stop(), which is a normal
-		// shutdown rather than a fatal error.
-		if err := server.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-			logger.Fatalf("Serve for cachefs RPC: %s", err)
-		}
-	}()
+	// Use the listener's bound address, not the configured one, so a
+	// config like "127.0.0.1:0" logs the actual port.
+	logger.Infof("Serving RPC service on %s", listener.Addr().String())
+	go serveRPC(server, listener, true)
+	for _, ln := range loopbackListeners {
+		logger.Infof("Serving loopback RPC service on %s", ln.Addr().String())
+		go serveRPC(server, ln, false)
+	}
 }
 
 func (r *rpcService) GetServer() *grpc.Server {
@@ -169,7 +177,8 @@ func (r *rpcService) Stop() {
 	// this lock (Addr, GetServer, Serve) must not stall behind that drain.
 	r.Lock()
 	server, listener := r.grpcServer, r.listener
-	r.grpcServer, r.listener = nil, nil
+	loopbackListeners := r.loopbackListeners
+	r.grpcServer, r.listener, r.loopbackListeners = nil, nil, nil
 	r.Unlock()
 
 	if server != nil {
@@ -178,4 +187,52 @@ func (r *rpcService) Stop() {
 	if listener != nil {
 		listener.Close()
 	}
+	for _, ln := range loopbackListeners {
+		ln.Close()
+	}
+}
+
+// loopbackPort returns the port loopback listeners should reuse. It returns
+// false when the primary listener is not TCP or already listens on a loopback
+// or wildcard address.
+func loopbackPort(primary net.Addr) (int, bool) {
+	tcpAddr, ok := primary.(*net.TCPAddr)
+	if !ok || tcpAddr.IP.IsLoopback() || tcpAddr.IP.IsUnspecified() {
+		return 0, false
+	}
+	return tcpAddr.Port, true
+}
+
+// listenLoopback best-effort binds 127.0.0.1 and [::1] on the primary port.
+func listenLoopback(primary net.Addr) []net.Listener {
+	port, ok := loopbackPort(primary)
+	if !ok {
+		return nil
+	}
+	portStr := fmt.Sprintf("%d", port)
+	var listeners []net.Listener
+	if ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", portStr)); err != nil {
+		logger.Warnf("Listen on loopback \"127.0.0.1:%s\" failed: %s", portStr, err)
+	} else {
+		listeners = append(listeners, ln)
+	}
+	if ln, err := net.Listen("tcp", net.JoinHostPort("::1", portStr)); err != nil {
+		logger.Infof("Listen on loopback \"[::1]:%s\" failed: %s", portStr, err)
+	} else {
+		listeners = append(listeners, ln)
+	}
+	return listeners
+}
+
+func serveRPC(server *grpc.Server, listener net.Listener, primary bool) {
+	// Serve returns ErrServerStopped when called after Stop(), which is a normal
+	// shutdown rather than a fatal error.
+	err := server.Serve(listener)
+	if err == nil || errors.Is(err, grpc.ErrServerStopped) {
+		return
+	}
+	if primary {
+		logger.Fatalf("Serve for cachefs RPC: %s", err)
+	}
+	logger.Warnf("Serve loopback RPC on %s: %s", listener.Addr().String(), err)
 }
