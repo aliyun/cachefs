@@ -284,12 +284,6 @@ func (d *daemon) handleRequest(key uint64, req *Req, respCh chan *daemonResp) {
 	case REQ_CMTBLOCK:
 		header.Type = RESP_CMTBLOCK
 		info, status = d.CmtBlock(req)
-	case REQ_PREPARE:
-		header.Type = RESP_PREPARE
-		info, status = d.Prepare(req)
-	case REQ_COMMIT:
-		header.Type = RESP_COMMIT
-		info, status = d.Commit(req)
 	case REQ_GETBLKSIZ:
 		header.Type = RESP_GETBLKSIZ
 		info, status = d.GetBlockSize()

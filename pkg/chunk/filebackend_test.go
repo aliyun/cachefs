@@ -142,7 +142,7 @@ func TestDiskCacheExpireUsesCacheExpire(t *testing.T) {
 		cache.keys[idle] = cacheItem{size: 100, atime: ago(2 * day)}
 		cache.keys[stale] = cacheItem{size: 100, atime: ago(8 * day)}
 		cache.used = 300
-		mockRCache.On("revoke", stale.Target, uint64(0), stale.Blk).Once()
+		mockRCache.On("revoke", stale.Target, stale.Blk).Once()
 
 		cache.expire(now)
 
@@ -162,7 +162,7 @@ func TestDiskCacheExpireUsesCacheExpire(t *testing.T) {
 		cache.keys[idle] = cacheItem{size: 100, atime: ago(30 * day)}
 		cache.keys[stale] = cacheItem{size: 100, atime: ago(70 * day)}
 		cache.used = 200
-		mockRCache.On("revoke", stale.Target, uint64(0), stale.Blk).Once()
+		mockRCache.On("revoke", stale.Target, stale.Blk).Once()
 
 		cache.expire(now)
 
@@ -200,7 +200,7 @@ func TestScanCachedKeepsNewerAtime(t *testing.T) {
 	memAtime := uint32(time.Now().Unix())
 	cache.keys[tracked] = cacheItem{size: 10, atime: memAtime}
 	cache.keys[stale] = cacheItem{size: 10, atime: diskAtime - 1}
-	mockRCache.On("announce", untracked.Target, uint64(0), untracked.Blk).Once()
+	mockRCache.On("announce", untracked.Target, untracked.Blk).Once()
 
 	cache.scanCached()
 
@@ -575,14 +575,14 @@ func TestLoad(t *testing.T) {
 		cache, mockRCache := newCache(t)
 		// key is NOT in cache.keys (untracked)
 		createFile(t, cache)
-		mockRCache.On("announce", target, uint64(0), blk).Return()
+		mockRCache.On("announce", target, blk).Return()
 
 		_, rc, err := cache.load(target, blk, true)
 		require.NoError(t, err)
 		require.NotNil(t, rc)
 
 		// announce must be called for untracked files found on disk
-		mockRCache.AssertCalled(t, "announce", target, uint64(0), blk)
+		mockRCache.AssertCalled(t, "announce", target, blk)
 	})
 
 	t.Run("tracked key no file - key removed, announce not called", func(t *testing.T) {
@@ -622,9 +622,8 @@ func TestCache(t *testing.T) {
 	blk := uint32(1)
 	key := CacheKey{target, blk}
 	page := &Page{Data: []byte("mock data")}
-	len := uint64(0)
 
-	mockRCache.On("announce", target, len, uint32(1)).Once()
+	mockRCache.On("announce", target, blk).Once()
 
 	t.Run("cache with capacity 0", func(t *testing.T) {
 		cache.capacity = 0
@@ -859,8 +858,8 @@ func TestCacheSerfNilDegradesToFIFO(t *testing.T) {
 	cache.pages = make(map[CacheKey]*Page)
 
 	target := "target1"
-	mockRCache.On("announce", target, uint64(0), uint32(1)).Once()
-	mockRCache.On("announce", target, uint64(0), uint32(2)).Once()
+	mockRCache.On("announce", target, uint32(1)).Once()
+	mockRCache.On("announce", target, uint32(2)).Once()
 
 	cache.cache(target, 1, NewPage([]byte("a")))
 	cache.cache(target, 2, NewPage([]byte("b")))
@@ -893,9 +892,9 @@ func TestCachePreemptRevokesEvicted(t *testing.T) {
 
 		// The queued miss (blk 1) is announced, then revoked on eviction; the
 		// preempting hit (blk 2) is announced.
-		mockRCache.On("announce", target, uint64(0), uint32(1)).Once()
-		mockRCache.On("revoke", target, uint64(0), uint32(1)).Once()
-		mockRCache.On("announce", target, uint64(0), uint32(2)).Once()
+		mockRCache.On("announce", target, uint32(1)).Once()
+		mockRCache.On("revoke", target, uint32(1)).Once()
+		mockRCache.On("announce", target, uint32(2)).Once()
 
 		cache.cache(target, 1, NewPage([]byte("miss"))) // fills the queue
 		cache.cache(target, 2, NewPage([]byte("hit")))  // preempts blk 1
@@ -918,7 +917,7 @@ func TestCachePreemptRevokesEvicted(t *testing.T) {
 
 		// Only the first (queued) miss is announced; the second miss is dropped
 		// on full without ever being announced, so no revoke must fire.
-		mockRCache.On("announce", target, uint64(0), uint32(1)).Once()
+		mockRCache.On("announce", target, uint32(1)).Once()
 
 		cache.cache(target, 1, NewPage([]byte("miss1"))) // fills the queue
 		cache.cache(target, 2, NewPage([]byte("miss2"))) // dropped, never announced
@@ -929,7 +928,7 @@ func TestCachePreemptRevokesEvicted(t *testing.T) {
 		assert.EqualValues(t, 0, testutil.ToFloat64(cache.cacheDropPreempts))
 		cache.Unlock()
 		mockRCache.AssertExpectations(t)
-		mockRCache.AssertNotCalled(t, "revoke", target, uint64(0), uint32(2))
+		mockRCache.AssertNotCalled(t, "revoke", target, uint32(2))
 	})
 }
 
@@ -941,7 +940,7 @@ func TestCheck(t *testing.T) {
 	blk := uint32(1)
 	page := &Page{Data: []byte("mock data")}
 
-	mockRCache.On("announce", target, uint64(0), blk).Once()
+	mockRCache.On("announce", target, blk).Once()
 
 	t.Run("check existing cache", func(t *testing.T) {
 		cache.cache(target, blk, page)
@@ -1027,7 +1026,7 @@ func TestGetBlockFile(t *testing.T) {
 		atime := ci.atime
 		cache.keys[key3] = cacheItem{size: 8, atime: atime + 10}
 
-		mockRCache.On("revoke", target, uint64(0), uint32(1))
+		mockRCache.On("revoke", target, uint32(1))
 		file, err = cache.getBlockFile(target2, 1)
 		assert.Nil(t, err)
 		assert.NotNil(t, file)
@@ -1243,24 +1242,6 @@ func TestDiskClearBurst(t *testing.T) {
 			wantCnt:   0,
 			wantBytes: 0,
 		},
-		{
-			// All keys belong to an incomplete target and are always skipped by shouldSkip.
-			// Every compare pass makes 0 evictions, so the RETRY terminates without looping.
-			name:     "incomplete target - all keys skipped every pass, clearBurst returns without eviction",
-			capacity: 100,
-			burstCap: 300,
-			setupFn: func(cache *diskCache) {
-				now := uint32(time.Now().Unix())
-				cache.keys[CacheKey{"t", 1}] = cacheItem{size: 100, atime: now - 2}
-				cache.keys[CacheKey{"t", 2}] = cacheItem{size: 100, atime: now}
-				cache.used = 200
-				// Incomplete target: shouldSkip returns true for all keys of "t".
-				cache.targets = make(map[string]*targetItem)
-				cache.targets["t"] = &targetItem{atime: time.Now(), length: 200, complete: false}
-			},
-			wantCnt:   0,
-			wantBytes: 0,
-		},
 	}
 
 	for _, tt := range tests {
@@ -1272,7 +1253,7 @@ func TestDiskClearBurst(t *testing.T) {
 
 			if tt.wantCnt > 0 {
 				// The older key (blk=1) is always the one evicted
-				mockRCache.On("revoke", "target", uint64(0), uint32(1)).Once()
+				mockRCache.On("revoke", "target", uint32(1)).Once()
 			}
 
 			cnt, bytes := cache.clearBurst()
@@ -1307,8 +1288,8 @@ func TestDiskRemoveByPrefixKeepMultiplePrefixes(t *testing.T) {
 	cache.keys[evictKey] = cacheItem{size: 40, atime: uint32(time.Now().Unix())}
 	cache.used = 100
 
-	mockRCache.On("revoke", evictPageKey.Target, uint64(0), evictPageKey.Blk).Once()
-	mockRCache.On("revoke", evictKey.Target, uint64(0), evictKey.Blk).Once()
+	mockRCache.On("revoke", evictPageKey.Target, evictPageKey.Blk).Once()
+	mockRCache.On("revoke", evictKey.Target, evictKey.Blk).Once()
 
 	cnt, freed := cache.removeByPrefix(nil, []string{
 		"/modelscope/qwen/Qwen3.5-0.4B/",
@@ -1488,7 +1469,7 @@ func TestDiskSetCapacity(t *testing.T) {
 			tt.setupFn(cache)
 			if tt.wantCnt > 0 {
 				// The older key (blk=1) is always the one evicted
-				mockRCache.On("revoke", "target", uint64(0), uint32(1)).Once()
+				mockRCache.On("revoke", "target", uint32(1)).Once()
 			}
 			_, _, cnt, bytes := cache.setCapacity(tt.newCapacity, tt.newBurst)
 			assert.Equal(t, tt.wantCnt, cnt)
@@ -1553,10 +1534,9 @@ func TestDiskCacheLockTarget(t *testing.T) {
 	// newTestCache doesn't set the lock-eviction fields; add them. Allow any
 	// revoke call (doCleanup -> revokeDel fires for evicted targets).
 	cache.lockedBlocks = make(map[string]map[int]int)
-	cache.targets = make(map[string]*targetItem)
 	cache.evictsSkipLocked = prometheus.NewCounter(prometheus.CounterOpts{})
 	cache.evictsLocked = prometheus.NewCounter(prometheus.CounterOpts{})
-	mockRCache.On("revoke", mock.Anything, mock.Anything, mock.Anything).Return()
+	mockRCache.On("revoke", mock.Anything, mock.Anything).Return()
 
 	addKey := func(target string, blk uint32) {
 		key := CacheKey{target, blk}
@@ -1671,7 +1651,7 @@ func TestDiskCacheLockedDeleteCounter(t *testing.T) {
 	cache.lockedBlocks = make(map[string]map[int]int)
 	cache.evictsSkipLocked = prometheus.NewCounter(prometheus.CounterOpts{})
 	cache.evictsLocked = prometheus.NewCounter(prometheus.CounterOpts{})
-	mockRCache.On("revoke", mock.Anything, mock.Anything, mock.Anything).Return()
+	mockRCache.On("revoke", mock.Anything, mock.Anything).Return()
 
 	key := CacheKey{"t", 0}
 	cache.keys[key] = cacheItem{size: 1024, atime: uint32(time.Now().Unix())}

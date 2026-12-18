@@ -68,8 +68,6 @@ type localCache interface {
 	load(target string, blk uint32, touchLRU bool) (*Page, ChunkReader, error)
 	check(target string, blk uint32) bool
 	removeByPrefix(remove, keep []string) (int64, int64)
-	prepareFile(target string, length uint64) error
-	commitFile(target string) error
 	getBlockFile(target string, blk uint32) (*os.File, error)
 	prepareBlockFile(target string, blk uint32, size uint32) (*os.File, error)
 	commitBlockFile(target string, blk uint32, commit bool) error
@@ -103,12 +101,6 @@ type pendingBlockFile struct {
 	size    uint32
 }
 
-type targetItem struct {
-	atime    time.Time
-	length   uint64
-	complete bool
-}
-
 type diskCache struct {
 	sync.Mutex
 	store          *store
@@ -133,9 +125,6 @@ type diskCache struct {
 	// are not evicted under cache pressure or expiration (RemoveByPrefix is an
 	// exception). A block remains protected until all of its references are released.
 	lockedBlocks map[string]map[int]int
-
-	targetMu sync.Mutex
-	targets  map[string]*targetItem
 
 	commitMu sync.Mutex
 	toCommit map[CacheKey]*pendingBlockFile
@@ -210,17 +199,15 @@ func (cache *diskCache) writeDirectIOEnabled() bool {
 }
 
 type cacheEvictionContext struct {
-	age        uint32
-	delTargets map[string]*targetItem
-	freed      int64
-	prefix     string
-	todel      []CacheKey
+	age    uint32
+	freed  int64
+	prefix string
+	todel  []CacheKey
 }
 
 func newCacheEvictionContext() *cacheEvictionContext {
 	return &cacheEvictionContext{
-		todel:      make([]CacheKey, 0),
-		delTargets: make(map[string]*targetItem),
+		todel: make([]CacheKey, 0),
 	}
 }
 
@@ -264,7 +251,6 @@ func newLocalCache(config *StoreConfig, store *store, reg prometheus.Registerer)
 		nonhitpending:  make([]pendingCache, 0, int(pendingPages)),
 		pendingLimit:   int(pendingPages),
 		pages:          make(map[CacheKey]*Page),
-		targets:        make(map[string]*targetItem),
 		toCommit:       make(map[CacheKey]*pendingBlockFile),
 		cacheExpire:    config.CacheExpire,
 		readDIO:        readDIO,
@@ -291,7 +277,6 @@ func newLocalCache(config *StoreConfig, store *store, reg prometheus.Registerer)
 	}
 	go c.refreshCacheKeys()
 	go c.gcCommitBlockFiles()
-	go c.gcCommitTargets()
 	return c
 }
 
@@ -543,12 +528,7 @@ func (cache *diskCache) checkFreeSpace() {
 func (cache *diskCache) revokeDel(ectx *cacheEvictionContext) {
 	for _, key := range ectx.todel {
 		_ = os.Remove(cache.cachePath(key))
-		cache.store.rcache.revoke(key.Target, 0, key.Blk)
-	}
-	for target, ti := range ectx.delTargets {
-		_, sizeFile, _ := cache.metaPath(CacheKey{Target: target})
-		_ = os.Remove(sizeFile)
-		cache.store.rcache.revoke(target, ti.length, 0)
+		cache.store.rcache.revoke(key.Target, key.Blk)
 	}
 }
 
@@ -624,27 +604,6 @@ func (cache *diskCache) gcCommitBlockFiles() {
 	}
 }
 
-func (cache *diskCache) gcCommitTargets() {
-	// Don't start at the same time as gcCommitBlockFiles()
-	time.Sleep(time.Second * 5)
-	for {
-		time.Sleep(time.Minute)
-		twoMinAgo := time.Now().Add(-time.Minute * 2)
-		dels := []string{}
-		cache.targetMu.Lock()
-		for target, ti := range cache.targets {
-			if ti.atime.Before(twoMinAgo) && !ti.complete {
-				delete(cache.targets, target)
-				dels = append(dels, target)
-			}
-		}
-		cache.targetMu.Unlock()
-		if len(dels) > 0 {
-			logger.Infof("Discard stale pending targets: %v", dels)
-		}
-	}
-}
-
 // pendingLen returns the total number of blocks queued for writeback across both priority queues.
 // Caller must hold cache.Mutex.
 func (cache *diskCache) pendingLen() int {
@@ -711,10 +670,10 @@ func (cache *diskCache) cache(target string, blk uint32, p *Page) {
 	var preempted *CacheKey
 	defer func() {
 		if preempted != nil {
-			cache.store.rcache.revoke(preempted.Target, 0, preempted.Blk)
+			cache.store.rcache.revoke(preempted.Target, preempted.Blk)
 		}
 		if cached {
-			cache.store.rcache.announce(target, 0, blk)
+			cache.store.rcache.announce(target, blk)
 		}
 	}()
 	key := CacheKey{target, blk}
@@ -734,55 +693,6 @@ func (cache *diskCache) curFreeRatio() (float32, float32) {
 	return float32(free) / float32(total), float32(ffree) / float32(files)
 }
 
-// Write file which contains target length, cache target with this file indicates we treat the
-// target as a whole.
-func (cache *diskCache) saveSize(target string, length uint64) error {
-	// Fake a key, block count doesn't matter here
-	key := CacheKey{target, 0}
-	_, sizeFilePath, _ := cache.metaPath(key)
-	_, err := os.Stat(sizeFilePath)
-	if err == nil {
-		// file already exists, just return
-		return nil
-	}
-
-	if err := saveFile(sizeFilePath, []byte(strconv.FormatUint(length, 10))); err != nil {
-		return err
-	}
-	return nil
-}
-
-func (cache *diskCache) loadSize(sizeFilePath string) (uint64, error) {
-	file, err := os.Open(sizeFilePath)
-	if err != nil {
-		return 0, err
-	}
-	defer file.Close()
-	fi, err := file.Stat()
-	length := int(fi.Size())
-	if length > 20 {
-		return 0, fmt.Errorf("Size file %s is larger than 20 (%d)", sizeFilePath, length)
-	}
-
-	// target length <= 20
-	data := make([]byte, length)
-	n, err := file.Read(data)
-	if err != nil {
-		return 0, err
-	}
-	if n != length {
-		return 0, fmt.Errorf("Partial read %s, expect %d got %d", sizeFilePath, length, n)
-	}
-	size, err := strconv.ParseUint(string(data), 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("Parse size file %s: %s", sizeFilePath, err)
-	}
-	return size, nil
-}
-
-// Write cache meta file which contains its real target string, if key.Target is different with its
-// on-disk path. e.g. key.Target is "../test", its on-disk path would be "$CACHE_DIR/dotdot/test",
-// so we'll write its real target in "$CACHE_DIR/dotdot/test/meta" file.
 func (cache *diskCache) saveMeta(key CacheKey) (rerr error) {
 	target := key.Target
 	metaFilePath, _, onDiskTarget := cache.metaPath(key)
@@ -922,7 +832,7 @@ func (cache *diskCache) load(target string, blk uint32, _ bool) (*Page, ChunkRea
 			cache.keys[key] = cacheItem{size: it.size, atime: uint32(time.Now().Unix())}
 		} else {
 			// found untracked cache file, announce as well
-			cache.store.rcache.announce(target, 0, blk)
+			cache.store.rcache.announce(target, blk)
 		}
 		if cache.readDirectIOEnabled() {
 			return nil, newDirectCacheReader(cache.cachePath(key), cache.dio, f), nil
@@ -1080,40 +990,6 @@ func (cache *diskCache) removeByPrefix(remove, keep []string) (int64, int64) {
 	cache.revokeDel(ectx)
 	cache.Lock()
 	return int64(len(ectx.todel)), ectx.freed
-}
-
-func (cache *diskCache) prepareFile(target string, length uint64) error {
-	if length > uint64(cache.burstCap) {
-		return fmt.Errorf("Data length larger than cache capacity (%d > %d)", length, cache.burstCap)
-	}
-	cache.targetMu.Lock()
-	defer cache.targetMu.Unlock()
-	if t, ok := cache.targets[target]; !ok {
-		cache.targets[target] = &targetItem{time.Now(), length, false}
-		return nil
-	} else {
-		t.atime = time.Now()
-		return ErrExists
-	}
-}
-
-func (cache *diskCache) commitFile(target string) error {
-	cache.targetMu.Lock()
-	defer cache.targetMu.Unlock()
-	if ti, ok := cache.targets[target]; ok {
-		if !ti.complete {
-			ti.complete = true
-			cache.store.rcache.announce(target, ti.length, 0)
-			cache.targetMu.Unlock()
-			if err := cache.saveSize(target, ti.length); err != nil {
-				logger.Warn(err.Error())
-			}
-			cache.targetMu.Lock()
-		}
-		return nil
-	} else {
-		return ErrNotFound
-	}
 }
 
 func (cache *diskCache) getBlockFile(target string, blk uint32) (*os.File, error) {
@@ -1500,11 +1376,6 @@ func (cache *diskCache) evictCacheItem(ectx *cacheEvictionContext, key CacheKey,
 		cache.burstEvictBytes.Add(float64(size))
 	}
 
-	if ti, ok := cache.targets[key.Target]; ok {
-		delete(cache.targets, key.Target)
-		ectx.delTargets[key.Target] = ti
-	}
-
 	if evictionType == evictionRemoveByPrefix {
 		if len(ectx.prefix) == 0 {
 			logger.Debugf("remove %s by keep prefixes", key.String())
@@ -1558,12 +1429,6 @@ func (cache *diskCache) doCleanup(isBurst bool, evictionType string, skipKeys ma
 			logger.Tracef("Skip cleanup cache key %s", k.String())
 			return true
 		}
-		if ti, ok := cache.targets[k.Target]; ok {
-			// Don't cleanup not completed target, which might be in the middle of Set
-			if !ti.complete {
-				return true
-			}
-		}
 		// Skip cache hashed to local node if hash is enabled
 		if hash && cache.store.hashHit(k.String()) {
 			return true
@@ -1575,8 +1440,6 @@ func (cache *diskCache) doCleanup(isBurst bool, evictionType string, skipKeys ma
 	}
 
 	compareAndCleanup := func(compare, hash, pin bool) {
-		cache.targetMu.Lock()
-		defer cache.targetMu.Unlock()
 	RETRY:
 		var cnt int
 		var lastKey CacheKey
@@ -1657,8 +1520,8 @@ func (cache *diskCache) doCleanup(isBurst bool, evictionType string, skipKeys ma
 
 	delCnt := len(ectx.todel)
 	if delCnt > 0 {
-		logger.Debugf("cleanup cache (%s): remaining %d blocks (%d MB), freed %d blocks (%d MB), %d targets in %s",
-			cache.dir, len(cache.keys), cache.used>>20, delCnt, ectx.freed>>20, len(ectx.delTargets), time.Since(start))
+		logger.Debugf("cleanup cache (%s): remaining %d blocks (%d MB), freed %d blocks (%d MB) in %s",
+			cache.dir, len(cache.keys), cache.used>>20, delCnt, ectx.freed>>20, time.Since(start))
 	}
 	cache.Unlock()
 	cache.revokeDel(ectx)
@@ -1675,17 +1538,10 @@ func (cache *diskCache) scanCached() {
 	cache.scanned = false
 	cache.Unlock()
 
-	type targetSize struct {
-		current uint64
-		total   uint64
-	}
-
 	var start = time.Now()
 	var oneMinAgo = start.Add(-time.Minute)
 	targetMap := make(map[string]string)
-	sizeMap := make(map[string]*targetSize)
 	staleMetaFiles := make(map[string]struct{})
-	targetCnt := 0
 
 	logger.Debugf("Scan %s to find cached blocks", cache.dir)
 	_ = filepath.Walk(cache.dir, func(path string, fi os.FileInfo, err error) error {
@@ -1741,38 +1597,6 @@ func (cache *diskCache) scanCached() {
 				delete(staleMetaFiles, onDiskTarget)
 			}
 
-			// Load and save target length if there's size file
-			if ts, ok := sizeMap[key.Target]; !ok {
-				sizeFilePath := filepath.Join(filepath.Dir(path), sizeFileName)
-				if _, err := os.Stat(sizeFilePath); err == nil {
-					length, err := cache.loadSize(sizeFilePath)
-					if err != nil {
-						logger.Warn(err.Error())
-					} else {
-						ts := &targetSize{
-							current: uint64(fi.Size()),
-							total:   length,
-						}
-						sizeMap[key.Target] = ts
-						if err := cache.prepareFile(key.Target, length); err != nil {
-							logger.Infof("Prepare target %s during scan: %s", key.Target, err)
-						}
-					}
-				}
-			} else {
-				ts.current += uint64(fi.Size())
-				if ts.current == ts.total {
-					if err := cache.commitFile(key.Target); err != nil {
-						// If target size is larger than cache capacity,
-						// prepare may fail, and commit here may fail as
-						// well.
-						logger.Infof("Commit target %s during scan: %s", key.Target, err)
-					} else {
-						targetCnt++
-					}
-				}
-			}
-
 			// Add and announce cache, but skip announce previously cached blocks
 			atime := uint32(getAtime(fi).Unix())
 
@@ -1787,7 +1611,7 @@ func (cache *diskCache) scanCached() {
 			}
 			cache.add(key, int32(fi.Size()), atime)
 			if !tracked {
-				cache.store.rcache.announce(key.Target, 0, key.Blk)
+				cache.store.rcache.announce(key.Target, key.Blk)
 			}
 		}
 		return nil
@@ -1809,43 +1633,23 @@ func (cache *diskCache) scanCached() {
 	cache.Lock()
 	cache.scanned = true
 	cache.tmpKeys = nil
-	logger.Infof("Found %d cached blocks (%d bytes), %d targets, in %s with %s", len(cache.keys), cache.used, targetCnt, cache.dir, time.Since(start))
+	logger.Infof("Found %d cached blocks (%d bytes), in %s with %s", len(cache.keys), cache.used, cache.dir, time.Since(start))
 	cache.Unlock()
 }
 
 func (cache *diskCache) dump() *metaInfo {
 	tms := make(map[string]*targetMeta)
-	skipTargets := make(map[string]struct{})
 	cache.Lock()
-	cache.targetMu.Lock()
-	defer cache.targetMu.Unlock()
 	defer cache.Unlock()
-
-	for target, titem := range cache.targets {
-		// Skip not fully cached targets
-		if !titem.complete {
-			continue
-		}
-		// targetMeta with block bitset as nil indicates treat target as a whole
-		tms[target] = &targetMeta{
-			Length: titem.length,
-		}
-		skipTargets[target] = struct{}{}
-	}
 
 	keys := cache.keys
 	if keys == nil || len(keys) == 0 {
 		keys = cache.tmpKeys
 	}
 	addTargets := func(k CacheKey) {
-		// Skip already processed targets
-		if _, ok := skipTargets[k.Target]; ok {
-			return
-		}
 		tm, ok := tms[k.Target]
 		if !ok {
 			tm = &targetMeta{
-				Length: 0,
 				Blocks: bitset.New(uint(k.Blk)),
 			}
 			tms[k.Target] = tm

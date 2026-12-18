@@ -94,14 +94,12 @@ func (k *CacheKey) String() string {
 	return k.Target + "/" + string(strconv.AppendUint(digits[:0], uint64(k.Blk), 10))
 }
 
-type targetInfo struct {
-	length uint64              // target length
-	nodes  map[string]struct{} // nodes that has this target
-}
-
+// targetMeta keeps the single Blocks field in its own struct (instead of using
+// a bare map[string]*bitset.BitSet) so the serf payload stays an object with a
+// "Blocks" key; old nodes that still expect the historical "Length" key decode
+// it as zero and fall back to the same per-block path.
 type targetMeta struct {
-	Length uint64         // target length
-	Blocks *bitset.BitSet // bitset of target blocks, nil means treat target as a whole
+	Blocks *bitset.BitSet // bitset of target blocks
 }
 
 // describe tracker info
@@ -113,9 +111,9 @@ type metaInfo struct {
 
 func (tm *targetMeta) String() string {
 	if tm.Blocks == nil {
-		return fmt.Sprintf("Length: %d, Blocks: nil", tm.Length)
+		return "Blocks: nil"
 	}
-	return fmt.Sprintf("Length: %d, Blocks: %v", tm.Length, tm.Blocks)
+	return fmt.Sprintf("Blocks: %v", tm.Blocks)
 }
 
 func (mi *metaInfo) String() string {
@@ -155,7 +153,7 @@ type Store interface {
 
 	// UnlockTarget drops one matching protection reference. Its block list must
 	// select the same blocks as the corresponding LockTarget call; nil and empty
-	// lists are equivalent whole-target selections.
+	// lists both protect every block of the target.
 	UnlockTarget(target string, blocks []uint32)
 
 	// Remove all cache items that matche given target prefixes in `remove`, or only keep cache
@@ -719,18 +717,12 @@ func (s *store) localTrackerSnapshot(prefixes []string) map[string]map[string]*b
 		if len(genPrefixes) > 0 && !hasAnyPrefix(key, genPrefixes) {
 			continue
 		}
-		var bs *bitset.BitSet
-		if tm.Blocks != nil {
-			bs = tm.Blocks
-		} else {
-			// Fully-cached target: expand the whole file into individual block numbers.
-			nblk := uint((tm.Length + uint64(s.config.BlockSize) - 1) / uint64(s.config.BlockSize))
-			bs = bitset.New(nblk)
-			for i := uint(0); i < nblk; i++ {
-				bs.Set(i)
-			}
+		// Skip targets without a block bitset.
+		if tm.Blocks == nil {
+			logger.Warnf("Skip target %s without block bitset in local tracker snapshot", key)
+			continue
 		}
-		out[strings.TrimPrefix(key, strip)] = map[string]*bitset.BitSet{node: bs}
+		out[strings.TrimPrefix(key, strip)] = map[string]*bitset.BitSet{node: tm.Blocks}
 	}
 	return out
 }

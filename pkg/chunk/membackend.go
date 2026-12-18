@@ -65,9 +65,6 @@ type mcache struct {
 	// exception). A block remains protected until all of its references are released.
 	lockedBlocks map[string]map[int]int
 
-	targetMu sync.Mutex
-	targets  map[string]*targetItem
-
 	commitMu sync.Mutex
 	toCommit map[CacheKey]*pendingPage
 
@@ -100,17 +97,15 @@ type mcache struct {
 }
 
 type memEvictionContext struct {
-	age        time.Duration
-	delTargets map[string]*targetItem
-	freed      int64
-	prefix     string
-	todel      map[CacheKey]*Page
+	age    time.Duration
+	freed  int64
+	prefix string
+	todel  map[CacheKey]*Page
 }
 
 func newMemEvictionContext() *memEvictionContext {
 	return &memEvictionContext{
-		delTargets: make(map[string]*targetItem),
-		todel:      make(map[CacheKey]*Page),
+		todel: make(map[CacheKey]*Page),
 	}
 }
 
@@ -147,7 +142,6 @@ func newMemCache(config *StoreConfig, store *store, reg prometheus.Registerer) *
 		pages:        make(map[CacheKey]memItem),
 		lru:          newBlockLRU(config.BlockLRUSize),
 		lockedBlocks: make(map[string]map[int]int),
-		targets:      make(map[string]*targetItem),
 		toCommit:     make(map[CacheKey]*pendingPage),
 		cacheExpire:  config.CacheExpire,
 	}
@@ -162,7 +156,6 @@ func newMemCache(config *StoreConfig, store *store, reg prometheus.Registerer) *
 		go c.cleanupExpire()
 	}
 	go c.gcCommitPages()
-	go c.gcCommitTargets()
 	logger.Infof("Memory cache: capacity %d MB, burst capacity %d MB", c.capacity>>20, c.burstCap>>20)
 	return c
 }
@@ -390,29 +383,6 @@ func (c *mcache) gcCommitPages() {
 	}
 }
 
-func (c *mcache) gcCommitTargets() {
-	// Don't start at the same time as gcCommitPages()
-	time.Sleep(time.Second * 5)
-	for {
-		time.Sleep(time.Minute)
-		twoMinAgo := time.Now().Add(-time.Minute * 2)
-		dels := []string{}
-		c.targetMu.Lock()
-		for target, ti := range c.targets {
-			if ti.atime.Before(twoMinAgo) && !ti.complete {
-				delete(c.targets, target)
-				dels = append(dels, target)
-			}
-		}
-		c.targetMu.Unlock()
-		if len(dels) > 0 {
-			for _, target := range dels {
-				logger.Infof("Discard stale pending target %s", target)
-			}
-		}
-	}
-}
-
 func (c *mcache) cache(target string, blk uint32, p *Page) {
 	if c.burstCap == 0 {
 		return
@@ -456,7 +426,7 @@ func (c *mcache) cache(target string, blk uint32, p *Page) {
 		// Don't cleanup just added cache
 		c.cleanup(skip)
 	}
-	c.store.rcache.announce(key.Target, 0, key.Blk)
+	c.store.rcache.announce(key.Target, key.Blk)
 }
 
 func (c *mcache) removeByPrefix(remove, keep []string) (int64, int64) {
@@ -500,35 +470,6 @@ func (c *mcache) check(target string, blk uint32) bool {
 		return true
 	}
 	return false
-}
-
-func (c *mcache) prepareFile(target string, length uint64) error {
-	if length > uint64(c.burstCap) {
-		return ErrTooLarge
-	}
-	c.targetMu.Lock()
-	defer c.targetMu.Unlock()
-	if ti, ok := c.targets[target]; !ok {
-		c.targets[target] = &targetItem{time.Now(), length, false}
-		return nil
-	} else {
-		ti.atime = time.Now()
-		return ErrExists
-	}
-}
-
-func (c *mcache) commitFile(target string) error {
-	c.targetMu.Lock()
-	defer c.targetMu.Unlock()
-	if ti, ok := c.targets[target]; ok {
-		if !ti.complete {
-			ti.complete = true
-			c.store.rcache.announce(target, ti.length, 0)
-		}
-		return nil
-	} else {
-		return ErrNotFound
-	}
 }
 
 func (c *mcache) getBlockFile(target string, blk uint32) (*os.File, error) {
@@ -778,10 +719,6 @@ func (c *mcache) evictCacheItem(ectx *memEvictionContext, key CacheKey, mi memIt
 	c.used -= int64(cap(mi.page.Data))
 	delete(c.pages, key)
 	c.lru.remove(key)
-	if ti, ok := c.targets[key.Target]; ok {
-		delete(c.targets, key.Target)
-		ectx.delTargets[key.Target] = ti
-	}
 
 	if evictionType == evictionRemoveByPrefix {
 		if len(ectx.prefix) == 0 {
@@ -824,12 +761,6 @@ func (c *mcache) doCleanup(targetCapacity int64, evictionType string, skipKeys m
 			logger.Tracef("Skip cleanup cache key %s", k.String())
 			return true
 		}
-		if ti, ok := c.targets[k.Target]; ok {
-			// Don't cleanup not completed target, which might be in the middle of Set
-			if !ti.complete {
-				return true
-			}
-		}
 		return false
 	}
 
@@ -849,8 +780,6 @@ func (c *mcache) doCleanup(targetCapacity int64, evictionType string, skipKeys m
 	}
 
 	compareAndCleanup := func(compare, hash, pin bool) {
-		c.targetMu.Lock()
-		defer c.targetMu.Unlock()
 	RETRY:
 		var cnt int
 		var lastKey CacheKey
@@ -929,7 +858,6 @@ func (c *mcache) doCleanup(targetCapacity int64, evictionType string, skipKeys m
 	// If regular rounds cannot reach the target, evict LRU entries oldest first while retaining
 	// hard-skip conditions.
 	if !shouldStop() && c.lru != nil {
-		c.targetMu.Lock()
 		c.lru.forEach(func(key CacheKey) bool {
 			if shouldStop() {
 				return false
@@ -942,12 +870,11 @@ func (c *mcache) doCleanup(targetCapacity int64, evictionType string, skipKeys m
 			}
 			return !shouldStop()
 		})
-		c.targetMu.Unlock()
 	}
 
 	if len(ectx.todel) > 0 {
-		logger.Debugf("cleanup memory cache: remaining %d blocks %d MB, freed %d blocks %d MB, %d targets in %s",
-			len(c.pages), c.used>>20, len(ectx.todel), ectx.freed>>20, len(ectx.delTargets), time.Since(now))
+		logger.Debugf("cleanup memory cache: remaining %d blocks %d MB, freed %d blocks %d MB in %s",
+			len(c.pages), c.used>>20, len(ectx.todel), ectx.freed>>20, time.Since(now))
 	}
 
 	c.Unlock()
@@ -959,31 +886,12 @@ func (c *mcache) doCleanup(targetCapacity int64, evictionType string, skipKeys m
 
 func (c *mcache) dump() *metaInfo {
 	tms := make(map[string]*targetMeta)
-	skipTargets := make(map[string]struct{})
 	c.Lock()
-	c.targetMu.Lock()
-	defer c.targetMu.Unlock()
 	defer c.Unlock()
-	for target, titem := range c.targets {
-		// Skip not fully cached targets
-		if !titem.complete {
-			continue
-		}
-		// targetMeta with block bitset as nil indicates treat target as a whole
-		tms[target] = &targetMeta{
-			Length: titem.length,
-		}
-		skipTargets[target] = struct{}{}
-	}
 	for k := range c.pages {
-		// Skip already processed targets
-		if _, ok := skipTargets[k.Target]; ok {
-			continue
-		}
 		tm, ok := tms[k.Target]
 		if !ok {
 			tm = &targetMeta{
-				Length: 0,
 				Blocks: bitset.New(uint(k.Blk)),
 			}
 			tms[k.Target] = tm
@@ -1041,10 +949,7 @@ func (c *mcache) expire(now time.Time) {
 func (c *mcache) revokeDel(ectx *memEvictionContext) {
 	for key, p := range ectx.todel {
 		p.Release()
-		c.store.rcache.revoke(key.Target, 0, key.Blk)
-	}
-	for target, ti := range ectx.delTargets {
-		c.store.rcache.revoke(target, ti.length, 0)
+		c.store.rcache.revoke(key.Target, key.Blk)
 	}
 }
 

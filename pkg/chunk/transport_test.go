@@ -430,12 +430,10 @@ func TestGetMetaDump(t *testing.T) {
 			dumpResult: &metaInfo{
 				Targets: map[string]*targetMeta{
 					"/data/file1": {
-						Length: 8388608,
-						Blocks: nil,
+						Blocks: bitsetOf(0, 1),
 					},
 					"/data/file2": {
-						Length: 4194304,
-						Blocks: nil,
+						Blocks: bitsetOf(0),
 					},
 				},
 			},
@@ -446,23 +444,20 @@ func TestGetMetaDump(t *testing.T) {
 				BlockSize: 4194304,
 				Targets: map[string]*targetMeta{
 					"/data/file1": {
-						Length: 8388608,
-						Blocks: nil,
+						Blocks: bitsetOf(0, 1),
 					},
 					"/data/file2": {
-						Length: 4194304,
-						Blocks: nil,
+						Blocks: bitsetOf(0),
 					},
 				},
 			},
 		},
 		{
-			name: "bcache dump returns metaInfo with block-level targets",
+			name: "bcache dump returns metaInfo with sparse blocks",
 			dumpResult: &metaInfo{
 				Targets: map[string]*targetMeta{
 					"/data/file3": {
-						Length: 0,
-						Blocks: nil, // will be set in test
+						Blocks: bitsetOf(0, 2, 10),
 					},
 				},
 			},
@@ -473,8 +468,7 @@ func TestGetMetaDump(t *testing.T) {
 				BlockSize: 1048576,
 				Targets: map[string]*targetMeta{
 					"/data/file3": {
-						Length: 0,
-						Blocks: nil,
+						Blocks: bitsetOf(0, 2, 10),
 					},
 				},
 			},
@@ -525,7 +519,6 @@ func TestGetMetaDump(t *testing.T) {
 				for key, wantTarget := range tt.want.Targets {
 					gotTarget, ok := got.Targets[key]
 					assert.True(t, ok, "target %s should exist", key)
-					assert.Equal(t, wantTarget.Length, gotTarget.Length)
 					if wantTarget.Blocks == nil {
 						assert.Nil(t, gotTarget.Blocks)
 					} else {

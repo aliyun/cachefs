@@ -46,12 +46,6 @@ type DaemonClient interface {
 	// Put `blk` block of `target`
 	PutBlock(ctx context.Context, target string, blk, blklen uint32, page *Page) error
 
-	// Prepare and mark `target` as a whole
-	Prepare(ctx context.Context, target string, length uint64) error
-
-	// Commit `target` after writing full data
-	Commit(ctx context.Context, target string) error
-
 	// Get block size of daemon
 	GetBlockSize(ctx context.Context) (uint32, error)
 
@@ -501,76 +495,6 @@ func (c *daemonClient) CmtBlock(ctx context.Context, target string, blk, blklen 
 		resp := data.(*Resp)
 		if resp.Header.Status != STS_OK {
 			return errors.New(resp.Info.Message)
-		} else {
-			return nil
-		}
-	}
-}
-
-func (c *daemonClient) Prepare(ctx context.Context, target string, length uint64) error {
-	logger.Debugf("Prepare %s length %d to daemon", target, length)
-	req := c.buildRequest(REQ_PREPARE, target, length, 0, 0)
-	defer c.delRequest(req.req.Header.Id)
-
-	// send out request
-	c.reqCh <- req
-
-	// wait for response
-	timer := time.NewTimer(c.reqTimeout)
-	select {
-	case <-timer.C:
-		c.abortRequest(req.req.Header.Id)
-		return fmt.Errorf("request %d timed out", req.req.Header.Id)
-	case <-ctx.Done():
-		c.abortRequest(req.req.Header.Id)
-		return ctx.Err()
-	case data := <-req.respCh:
-		if err, ok := data.(error); ok {
-			return err
-		}
-		resp := data.(*Resp)
-		sts := resp.Header.Status
-		if sts != STS_OK {
-			if sts == STS_EXISTS {
-				return ErrExists
-			} else {
-				return errors.New(resp.Info.Message)
-			}
-		} else {
-			return nil
-		}
-	}
-}
-
-func (c *daemonClient) Commit(ctx context.Context, target string) error {
-	logger.Debugf("Commit %s to daemon", target)
-	req := c.buildRequest(REQ_COMMIT, target, 0, 0, 0)
-	defer c.delRequest(req.req.Header.Id)
-
-	// send out request
-	c.reqCh <- req
-
-	// wait for response
-	timer := time.NewTimer(c.reqTimeout)
-	select {
-	case <-timer.C:
-		c.abortRequest(req.req.Header.Id)
-		return fmt.Errorf("request %d timed out", req.req.Header.Id)
-	case <-ctx.Done():
-		c.abortRequest(req.req.Header.Id)
-		return ctx.Err()
-	case data := <-req.respCh:
-		if err, ok := data.(error); ok {
-			return err
-		}
-		resp := data.(*Resp)
-		sts := resp.Header.Status
-		if sts != STS_OK {
-			if sts == STS_NOTFOUND {
-				return ErrNotFound
-			} else {
-				return errors.New(resp.Info.Message)
-			}
 		} else {
 			return nil
 		}

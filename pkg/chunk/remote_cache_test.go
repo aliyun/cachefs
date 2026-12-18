@@ -38,7 +38,7 @@ func TestAnnounce(t *testing.T) {
 	target := "test-file"
 	nrblk := uint32(10)
 
-	r.announce(target, 0, nrblk)
+	r.announce(target, nrblk)
 
 	ptm, exists := r.pendingAnnounce[target]
 	if !exists {
@@ -59,7 +59,7 @@ func TestRevoke(t *testing.T) {
 	target := "test-file"
 	nrblk := uint32(10)
 
-	r.revoke(target, 0, nrblk)
+	r.revoke(target, nrblk)
 
 	ptm, exists := r.pendingRevoke[target]
 	if !exists {
@@ -94,7 +94,6 @@ func createMetaInfo() *metaInfo {
 		BlockSize: 4096,
 		Targets: map[string]*targetMeta{
 			"file1": {
-				Length: 12345,
 				Blocks: bitset.New(3),
 			},
 		},
@@ -548,9 +547,8 @@ func TestPeerCacheMetaInfo(t *testing.T) {
 			localAddr: "127.0.0.1:1234",
 			blockSize: 1024,
 		},
-		metaMap:   make(map[string]map[uint32]map[string]struct{}),
-		peerMap:   make(map[string]map[string]*bitset.BitSet),
-		targetMap: make(map[string]*targetInfo),
+		metaMap: make(map[string]map[uint32]map[string]struct{}),
+		peerMap: make(map[string]map[string]*bitset.BitSet),
 	}
 
 	info := &metaInfo{
@@ -565,13 +563,11 @@ func TestPeerCacheMetaInfo(t *testing.T) {
 	blocks.Set(3)
 	info.Targets["block_target"] = &targetMeta{
 		Blocks: blocks,
-		Length: 0,
 	}
 
-	// Test whole target
-	info.Targets["whole_target"] = &targetMeta{
+	// Entry without a block bitset is skipped with a warning
+	info.Targets["no_bitset_target"] = &targetMeta{
 		Blocks: nil,
-		Length: 4096,
 	}
 
 	// Test adding meta info
@@ -582,11 +578,7 @@ func TestPeerCacheMetaInfo(t *testing.T) {
 	assert.Contains(t, cache.metaMap["block_target"], uint32(1))
 	assert.Contains(t, cache.metaMap["block_target"], uint32(3))
 	assert.Contains(t, cache.metaMap["block_target"][1], "192.168.1.1:5678")
-
-	// Verify whole target was added
-	assert.Contains(t, cache.targetMap, "whole_target")
-	assert.Contains(t, cache.targetMap["whole_target"].nodes, "192.168.1.1:5678")
-	assert.Equal(t, uint64(4096), cache.targetMap["whole_target"].length)
+	assert.NotContains(t, cache.metaMap, "no_bitset_target")
 
 	// Test deleting meta info
 	cache.delMetaInfo(info)
@@ -594,9 +586,6 @@ func TestPeerCacheMetaInfo(t *testing.T) {
 	// Verify block target was deleted
 	assert.NotContains(t, cache.metaMap["block_target"], uint32(1))
 	assert.NotContains(t, cache.metaMap["block_target"], uint32(3))
-
-	// Verify whole target was deleted
-	assert.NotContains(t, cache.targetMap, "whole_target")
 }
 
 func TestPendingTargetMeta(t *testing.T) {
@@ -604,21 +593,21 @@ func TestPendingTargetMeta(t *testing.T) {
 	pending := make(map[string]*pendingTargetMeta)
 
 	// Add a block to a target
-	addPendingEvents(&mu, pending, "test_target", 0, 5)
+	addPendingEvents(&mu, pending, "test_target", 5)
 	assert.Contains(t, pending, "test_target")
 	assert.NotNil(t, pending["test_target"].target.Blocks)
 	assert.True(t, pending["test_target"].target.Blocks.Test(5))
 
 	// Add another block to the same target
-	addPendingEvents(&mu, pending, "test_target", 0, 10)
+	addPendingEvents(&mu, pending, "test_target", 10)
 	assert.True(t, pending["test_target"].target.Blocks.Test(5))
 	assert.True(t, pending["test_target"].target.Blocks.Test(10))
 
-	// Add whole target
-	addPendingEvents(&mu, pending, "whole_target", 1024, 0)
-	assert.Contains(t, pending, "whole_target")
-	assert.Equal(t, uint64(1024), pending["whole_target"].target.Length)
-	assert.Nil(t, pending["whole_target"].target.Blocks)
+	// Block 0 is a regular announce
+	addPendingEvents(&mu, pending, "first_target", 0)
+	assert.Contains(t, pending, "first_target")
+	assert.NotNil(t, pending["first_target"].target.Blocks)
+	assert.True(t, pending["first_target"].target.Blocks.Test(0))
 }
 
 func TestAddMetaInfo(t *testing.T) {
@@ -645,24 +634,20 @@ func TestAddMetaInfo(t *testing.T) {
 			wantBlocks:  0,
 		},
 		{
-			name:     "add new target with whole file",
+			// Entry without a block bitset: no blocks to track, so it is skipped.
+			name:     "entry without block bitset is skipped",
 			existing: map[string]map[uint32]map[string]struct{}{},
 			incoming: &metaInfo{
 				SrcAddr:   "10.0.0.1:9000",
 				BlockSize: 4194304,
 				Targets: map[string]*targetMeta{
 					"/data/file1": {
-						Length: 4194304, // 1 block
 						Blocks: nil,
 					},
 				},
 			},
 			wantTargets: 1, // 1 target in loop
-			wantBlocks:  1, // 1 block
-			verifyMetaMap: func(t *testing.T, metaMap map[string]map[uint32]map[string]struct{}) {
-				assert.Contains(t, metaMap, "/data/file1")
-				assert.Contains(t, metaMap["/data/file1"][0], "10.0.0.1:9000")
-			},
+			wantBlocks:  0, // nothing tracked
 		},
 		{
 			name:     "add new target with specific blocks",
@@ -672,7 +657,6 @@ func TestAddMetaInfo(t *testing.T) {
 				BlockSize: 4194304,
 				Targets: map[string]*targetMeta{
 					"/data/file2": {
-						Length: 0,
 						Blocks: func() *bitset.BitSet {
 							bs := bitset.New(3)
 							bs.Set(0)
@@ -703,7 +687,6 @@ func TestAddMetaInfo(t *testing.T) {
 				BlockSize: 4194304,
 				Targets: map[string]*targetMeta{
 					"/data/file1": {
-						Length: 0,
 						Blocks: func() *bitset.BitSet {
 							bs := bitset.New(2)
 							bs.Set(0)
@@ -736,7 +719,6 @@ func TestAddMetaInfo(t *testing.T) {
 				BlockSize: 4194304,
 				Targets: map[string]*targetMeta{
 					"/data/file1": {
-						Length: 0,
 						Blocks: func() *bitset.BitSet {
 							bs := bitset.New(3)
 							bs.Set(0)
@@ -767,12 +749,10 @@ func TestAddMetaInfo(t *testing.T) {
 				BlockSize: 4194304,
 				Targets: map[string]*targetMeta{
 					"/data/file1": {
-						Length: 8388608, // 2 blocks
-						Blocks: nil,
+						Blocks: bitsetOf(0, 1),
 					},
 					"/data/file2": {
-						Length: 4194304, // 1 block
-						Blocks: nil,
+						Blocks: bitsetOf(0),
 					},
 				},
 			},
@@ -794,7 +774,6 @@ func TestAddMetaInfo(t *testing.T) {
 				BlockSize: 4194304,
 				Targets: map[string]*targetMeta{
 					"/data/file1": {
-						Length: 0,
 						Blocks: func() *bitset.BitSet {
 							bs := bitset.New(5)
 							bs.Set(0)
@@ -806,7 +785,6 @@ func TestAddMetaInfo(t *testing.T) {
 						}(),
 					},
 					"/data/file2": {
-						Length: 0,
 						Blocks: func() *bitset.BitSet {
 							bs := bitset.New(2)
 							bs.Set(0)
@@ -836,9 +814,8 @@ func TestAddMetaInfo(t *testing.T) {
 				config: &remoteCacheConfig{
 					blockSize: 4194304,
 				},
-				metaMap:   tc.existing,
-				peerMap:   make(map[string]map[string]*bitset.BitSet),
-				targetMap: make(map[string]*targetInfo),
+				metaMap: tc.existing,
+				peerMap: make(map[string]map[string]*bitset.BitSet),
 			}
 
 			targets, blocks := r.addMetaInfo(tc.incoming)
@@ -860,9 +837,8 @@ func newReconcileCache() *peerCache {
 			localAddr: "127.0.0.1:1234",
 			blockSize: 1024,
 		},
-		metaMap:   make(map[string]map[uint32]map[string]struct{}),
-		peerMap:   make(map[string]map[string]*bitset.BitSet),
-		targetMap: make(map[string]*targetInfo),
+		metaMap: make(map[string]map[uint32]map[string]struct{}),
+		peerMap: make(map[string]map[string]*bitset.BitSet),
 	}
 }
 
@@ -879,7 +855,7 @@ func bitsetOf(idx ...uint) *bitset.BitSet {
 func blockMeta(src string, targets map[string]*bitset.BitSet) *metaInfo {
 	info := &metaInfo{SrcAddr: src, BlockSize: 1024, Targets: make(map[string]*targetMeta)}
 	for target, bs := range targets {
-		info.Targets[target] = &targetMeta{Blocks: bs, Length: 0}
+		info.Targets[target] = &targetMeta{Blocks: bs}
 	}
 	return info
 }
@@ -1080,42 +1056,17 @@ func TestReconcilePeer(t *testing.T) {
 		assertPeerMapConsistent(t, r)
 	})
 
-	t.Run("whole target expand then drop", func(t *testing.T) {
+	t.Run("entry without block bitset is skipped", func(t *testing.T) {
 		r := newReconcileCache()
 		info := &metaInfo{SrcAddr: A, BlockSize: 1024, Targets: map[string]*targetMeta{
-			"t1": {Blocks: bitsetOf(1), Length: 0},
-			"t2": {Blocks: nil, Length: 4096}, // 4 blocks (0-3)
-		}}
-		r.reconcilePeer(info)
-		assert.Contains(t, r.targetMap, "t2")
-		assert.Contains(t, r.targetMap["t2"].nodes, A)
-		for i := uint32(0); i < 4; i++ {
-			assert.Contains(t, r.metaMap["t2"][i], A)
-		}
-		assertPeerMapConsistent(t, r)
-
-		// Peer no longer reports t2; it must be purged from metaMap, peerMap and targetMap.
-		r.reconcilePeer(blockMeta(A, map[string]*bitset.BitSet{"t1": bitsetOf(1)}))
-		assert.NotContains(t, r.metaMap, "t2")
-		assert.NotContains(t, r.targetMap, "t2")
-		assert.NotContains(t, r.peerMap[A], "t2")
-		assertPeerMapConsistent(t, r)
-	})
-
-	t.Run("length mismatch skips target", func(t *testing.T) {
-		r := newReconcileCache()
-		// Local already knows t3 with a different length, owned by B.
-		r.targetMap["t3"] = &targetInfo{length: 2048, nodes: map[string]struct{}{B: {}}}
-		info := &metaInfo{SrcAddr: A, BlockSize: 1024, Targets: map[string]*targetMeta{
-			"t3": {Blocks: nil, Length: 4096},
+			"t1": {Blocks: bitsetOf(1)},
+			"t2": {Blocks: nil}, // no block bitset
 		}}
 		targets, added := r.reconcilePeer(info)
-		assert.Equal(t, 1, targets)
-		assert.Equal(t, 0, added)
-		// A must not be added to the mismatched target.
-		assert.NotContains(t, r.targetMap["t3"].nodes, A)
-		assert.Nil(t, r.peerMap[A])
-		assert.Equal(t, uint64(2048), r.targetMap["t3"].length)
+		assert.Equal(t, 2, targets) // nil Blocks still counts toward the dump's target count
+		assert.Equal(t, 1, added)
+		assert.NotContains(t, r.metaMap, "t2")
+		assert.Nil(t, r.peerMap[A]["t2"])
 		assertPeerMapConsistent(t, r)
 	})
 
@@ -1137,22 +1088,20 @@ func TestCleanupMemberPeerMap(t *testing.T) {
 	const A = "192.168.1.1:5678"
 	const B = "192.168.1.2:5678"
 	r := newReconcileCache()
-	// A holds t1 blocks {1,2} and the whole target t2 (length 4096 -> 4 blocks).
+	// A holds t1 blocks {1,2} and t2 blocks {0,1}.
 	r.reconcilePeer(&metaInfo{SrcAddr: A, BlockSize: 1024, Targets: map[string]*targetMeta{
-		"t1": {Blocks: bitsetOf(1, 2), Length: 0},
-		"t2": {Blocks: nil, Length: 4096},
+		"t1": {Blocks: bitsetOf(1, 2)},
+		"t2": {Blocks: bitsetOf(0, 1)},
 	}})
 	// B shares block 2 of t1 and additionally holds block 3.
 	r.reconcilePeer(blockMeta(B, map[string]*bitset.BitSet{"t1": bitsetOf(2, 3)}))
 
-	rmblk, rmtarget := r.cleanupMember(A)
-	assert.Equal(t, 6, rmblk)    // t1{1,2}=2 + t2{0,1,2,3}=4
-	assert.Equal(t, 1, rmtarget) // whole target t2
+	rmblk := r.cleanupMember(A)
+	assert.Equal(t, 4, rmblk) // t1{1,2} + t2{0,1}
 
 	// A is fully gone.
 	assert.NotContains(t, r.peerMap, A)
 	assert.NotContains(t, r.metaMap, "t2")
-	assert.NotContains(t, r.targetMap, "t2")
 	assert.NotContains(t, r.metaMap["t1"], uint32(1)) // only A had block 1
 
 	// B is untouched.
