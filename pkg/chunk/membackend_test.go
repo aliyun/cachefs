@@ -112,11 +112,11 @@ type RCacheMock struct {
 	LoadBehavior func(ctx context.Context, target string, nrblk, blklen uint32) (*Page, error)
 }
 
-func (r *RCacheMock) announce(target string, length uint64, nrblk uint32) {
+func (r *RCacheMock) announce(target string, nrblk uint32) {
 	r.Announced[target] = nrblk
 }
 
-func (r *RCacheMock) revoke(target string, length uint64, nrblk uint32) {
+func (r *RCacheMock) revoke(target string, nrblk uint32) {
 	r.Revoked[target] = nrblk
 }
 
@@ -765,7 +765,7 @@ func TestMemCommitBlockFile(t *testing.T) {
 			},
 		}
 
-		mockRCache.On("announce", target, uint64(0), uint32(1)).Once()
+		mockRCache.On("announce", target, uint32(1)).Once()
 
 		err = cache.commitBlockFile(target, 1, true)
 
@@ -997,7 +997,6 @@ func newTestMcache(t *testing.T) *mcache {
 		pages:        make(map[CacheKey]memItem),
 		lru:          newBlockLRU(0),
 		lockedBlocks: make(map[string]map[int]int),
-		targets:      make(map[string]*targetItem),
 
 		cacheWrites:                 prometheus.NewCounter(prometheus.CounterOpts{}),
 		cacheWriteBytes:             prometheus.NewCounter(prometheus.CounterOpts{}),
@@ -1078,30 +1077,6 @@ func TestMemClearBurst(t *testing.T) {
 					page:  page,
 				}
 				cache.used = 100
-			},
-			wantCnt:   0,
-			wantBytes: 0,
-		},
-		{
-			// All pages belong to an incomplete target and are always skipped by shouldSkip.
-			// Every compare pass makes 0 evictions, so the RETRY terminates without looping.
-			name:     "incomplete target - all pages skipped every pass, clearBurst returns without eviction",
-			capacity: 50,
-			burstCap: 200,
-			setupFn: func(cache *mcache) {
-				for i := uint32(1); i <= 2; i++ {
-					page := &Page{Data: make([]byte, 50)}
-					page.Acquire()
-					cache.pages[CacheKey{"t", i}] = memItem{
-						atime: time.Now().Add(-time.Duration(i) * time.Second),
-						page:  page,
-					}
-				}
-				cache.used = 100
-				// Incomplete target: shouldSkip returns true for all pages of "t".
-				cache.targetMu.Lock()
-				cache.targets["t"] = &targetItem{atime: time.Now(), length: 100, complete: false}
-				cache.targetMu.Unlock()
 			},
 			wantCnt:   0,
 			wantBytes: 0,

@@ -29,9 +29,7 @@ const (
 	REQ_PUTBLOCK  uint8 = 2
 	REQ_CMTBLOCK  uint8 = 3
 	REQ_GETBLKSIZ uint8 = 4
-	REQ_PREPARE   uint8 = 5
-	REQ_COMMIT    uint8 = 6
-	REQ_FILLBLOCK uint8 = 7
+	REQ_FILLBLOCK uint8 = 5
 	REQ_START     uint8 = REQ_GETBLOCK
 	REQ_END       uint8 = REQ_FILLBLOCK
 
@@ -39,9 +37,7 @@ const (
 	RESP_PUTBLOCK  uint8 = 102
 	RESP_CMTBLOCK  uint8 = 103
 	RESP_GETBLKSIZ uint8 = 104
-	RESP_PREPARE   uint8 = 105
-	RESP_COMMIT    uint8 = 106
-	RESP_FILLBLOCK uint8 = 107
+	RESP_FILLBLOCK uint8 = 105
 	RESP_START     uint8 = RESP_GETBLOCK
 	RESP_END       uint8 = RESP_FILLBLOCK
 

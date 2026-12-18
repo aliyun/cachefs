@@ -186,12 +186,9 @@ func (r *peerCache) handleSerfMemberLeaveEvent() {
 		case members := <-r.serfUser.MemberLeaveCh:
 			start := time.Now()
 			rmblk := 0
-			rmtarget := 0
 			rmseeder := 0
 			for _, mem := range members {
-				b, t := r.cleanupMember(mem.Addr)
-				rmblk += b
-				rmtarget += t
+				rmblk += r.cleanupMember(mem.Addr)
 				r.transport.updateRdmaPeer(mem.Addr, "")
 			}
 			r.seederMu.Lock()
@@ -203,17 +200,15 @@ func (r *peerCache) handleSerfMemberLeaveEvent() {
 				rmseeder += 1
 			}
 			r.seederMu.Unlock()
-			logger.Infof("Handle %d left members in %s, removed %d blocks, %d targets, %d seeders",
-				len(members), time.Since(start), rmblk, rmtarget, rmseeder)
+			logger.Infof("Handle %d left members in %s, removed %d blocks, %d seeders",
+				len(members), time.Since(start), rmblk, rmseeder)
 		}
 	}
 }
 
 // Clean up metadata associated with the member that left.
-func (r *peerCache) cleanupMember(memAddr string) (int, int) {
+func (r *peerCache) cleanupMember(memAddr string) int {
 	rmblk := 0
-	rmtarget := 0
-	r.targetMu.Lock()
 	r.metaMu.Lock()
 	// peerMap gives the exact set of blocks this member held, so we touch only its own
 	// footprint instead of scanning the whole metaMap.
@@ -226,20 +221,7 @@ func (r *peerCache) cleanupMember(memAddr string) (int, int) {
 	}
 	delete(r.peerMap, memAddr)
 	r.metaMu.Unlock()
-
-	for target, tinfo := range r.targetMap {
-		if _, exists := tinfo.nodes[memAddr]; exists {
-			logger.Debugf("delete %s from %s target map", memAddr, target)
-			rmtarget++
-			delete(tinfo.nodes, memAddr)
-		}
-		// Remove target if no more peers are associated with it.
-		if len(tinfo.nodes) == 0 {
-			delete(r.targetMap, target)
-		}
-	}
-	r.targetMu.Unlock()
-	return rmblk, rmtarget
+	return rmblk
 }
 
 // serveExchangeTracker is a worker goroutine that processes ExchangeTracker

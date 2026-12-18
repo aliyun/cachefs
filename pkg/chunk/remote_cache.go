@@ -91,8 +91,8 @@ var (
 )
 
 type remoteCache interface {
-	announce(target string, length uint64, nrblk uint32)
-	revoke(target string, length uint64, nrblk uint32)
+	announce(target string, nrblk uint32)
+	revoke(target string, nrblk uint32)
 	load(ctx context.Context, target string, nrblk, blklen uint32) (*Page, error)
 	setDataReady()
 	addMetaInfo(remoteMeta *metaInfo) (int, int)
@@ -129,7 +129,7 @@ type remoteCacheConfig struct {
 }
 
 type pendingTargetMeta struct {
-	// bitset of blocks, nil means announce or revoke target as a whole
+	// bitset of blocks
 	target *targetMeta
 	// creation time
 	ctime time.Time
@@ -154,12 +154,6 @@ type peerCache struct {
 	revokeMu        sync.Mutex
 	pendingAnnounce map[string]*pendingTargetMeta
 	pendingRevoke   map[string]*pendingTargetMeta
-
-	// target map tracks cache targets own by which nodes,
-	// first indexed by target file, then node ip that has this target as a whole.
-	// lock targetMu first then metaMu
-	targetMu  sync.Mutex
-	targetMap map[string]*targetInfo
 
 	// meta map tracks cache blocks own by which nodes,
 	// first indexed by target file, then by block number, then node ip that has this block.
@@ -249,7 +243,6 @@ func newRemoteCache(cfg *remoteCacheConfig, store *store, reg prometheus.Registe
 		revokeCh:        make(chan *metaInfo, 1024),
 		metaMap:         make(map[string]map[uint32]map[string]struct{}),
 		peerMap:         make(map[string]map[string]*bitset.BitSet),
-		targetMap:       make(map[string]*targetInfo),
 		seeders:         make(map[string]struct{}),
 		dataReady:       atomic.Bool{},
 		blacklists:      make(map[string]time.Time),
@@ -342,9 +335,9 @@ func (r *peerCache) scanPendingEvents() {
 			for target, ptm := range pending {
 				count := ptm.target.Blocks.Count()
 				// broadcast if older than 2 x GossipInterval or has more
-				// 10 blocks or broadcast target file as a whole (length > 0)
+				// 10 blocks
 				if ptm.ctime.Add(2*ss.GossipInterval).Before(time.Now()) ||
-					count >= 10 || ptm.target.Length > 0 {
+					count >= 10 {
 					delete(pending, target)
 					minfo.Targets[target] = ptm.target
 				}
@@ -368,39 +361,28 @@ func (r *peerCache) scanPendingEvents() {
 	go scanFunc(r.revokeCh, &r.revokeMu, r.pendingRevoke)
 }
 
-func addPendingEvents(mu *sync.Mutex, pending map[string]*pendingTargetMeta, target string, length uint64, nrblk uint32) {
+func addPendingEvents(mu *sync.Mutex, pending map[string]*pendingTargetMeta, target string, nrblk uint32) {
 	mu.Lock()
 	defer mu.Unlock()
 	ptm, ok := pending[target]
 	if !ok {
-		tm := &targetMeta{}
-		// length > 0 indicates announce the whole target
-		if length == 0 {
-			tm.Blocks = bitset.New(uint(nrblk))
-		}
 		ptm = &pendingTargetMeta{
-			target: tm,
+			target: &targetMeta{Blocks: bitset.New(uint(nrblk))},
 			ctime:  time.Now(),
 		}
 		pending[target] = ptm
 	}
-	if length > 0 {
-		ptm.target.Length = length
-		ptm.target.Blocks = nil
-	}
-	if ptm.target.Blocks != nil {
-		ptm.target.Blocks.Set(uint(nrblk))
-	}
+	ptm.target.Blocks.Set(uint(nrblk))
 }
 
-// announce `target` block `nrblk` to peers, if length > 0, then we announce `target` as a whole
-func (r *peerCache) announce(target string, length uint64, nrblk uint32) {
-	addPendingEvents(&r.announceMu, r.pendingAnnounce, target, length, nrblk)
+// announce `target` block `nrblk` to peers
+func (r *peerCache) announce(target string, nrblk uint32) {
+	addPendingEvents(&r.announceMu, r.pendingAnnounce, target, nrblk)
 }
 
-// revoke `target` block `nrblk` to peers, if length > 0 then we announce `target` as a whole
-func (r *peerCache) revoke(target string, length uint64, nrblk uint32) {
-	addPendingEvents(&r.revokeMu, r.pendingRevoke, target, length, nrblk)
+// revoke `target` block `nrblk` to peers
+func (r *peerCache) revoke(target string, nrblk uint32) {
+	addPendingEvents(&r.revokeMu, r.pendingRevoke, target, nrblk)
 }
 
 // add given peer addr to black list
@@ -840,47 +822,15 @@ func (r *peerCache) addMetaInfo(info *metaInfo) (int, int) {
 		}
 		r.metaMu.Unlock()
 	}
-	addTarget := func(target string, length uint64) {
-		logger.Debugf("Add announce info for target %s length %v", target, length)
-		r.targetMu.Lock()
-		if t, ok := r.targetMap[target]; ok {
-			if t.length != length {
-				logger.Warnf("Announced target %s length %d != local length %d", target, length, t.length)
-				r.targetMu.Unlock()
-				return
-			} else {
-				t.nodes[info.SrcAddr] = struct{}{}
-			}
-		} else {
-			t = &targetInfo{
-				length: length,
-				nodes:  make(map[string]struct{}),
-			}
-			t.nodes[info.SrcAddr] = struct{}{}
-			t.length = length
-			r.targetMap[target] = t
-		}
-		r.targetMu.Unlock()
-
-		blksiz := r.config.blockSize
-		cnt := utils.GetBlockCount(length, blksiz)
-		blocks := bitset.New(uint(cnt))
-		for i := uint32(0); i < cnt; i++ {
-			blocks.Set(uint(i))
-		}
-		// Set all blocks of target (addBlocks will increment blkcnt)
-		addBlocks(target, blocks)
-	}
 
 	for target, tm := range info.Targets {
 		targetcnt++
-		if tm.Length == 0 {
-			// Process target blocks
-			addBlocks(target, tm.Blocks)
-		} else {
-			// Process whole target
-			addTarget(target, tm.Length)
+		// Skip targets without a block bitset; there are no blocks to track.
+		if tm.Blocks == nil {
+			logger.Warnf("Skip target %s without block bitset from %s", target, info.SrcAddr)
+			continue
 		}
+		addBlocks(target, tm.Blocks)
 	}
 
 	return targetcnt, blkcnt
@@ -894,24 +844,12 @@ func (r *peerCache) delMetaInfo(info *metaInfo) {
 			r.clearPeerBlock(info.SrcAddr, target, uint32(i))
 		}
 	}
-	delTarget := func(target string) {
-		r.targetMu.Lock()
-		defer r.targetMu.Unlock()
-		if t, ok := r.targetMap[target]; ok {
-			delete(t.nodes, info.SrcAddr)
-			if len(t.nodes) == 0 {
-				delete(r.targetMap, target)
-			}
-		}
-	}
 	for target, tm := range info.Targets {
-		if tm.Length == 0 {
-			// Process target blocks
-			delBlocks(target, tm.Blocks)
-		} else {
-			// Process whole target
-			delTarget(target)
+		if tm.Blocks == nil {
+			logger.Warnf("Skip target %s without block bitset from %s", target, info.SrcAddr)
+			continue
 		}
+		delBlocks(target, tm.Blocks)
 	}
 }
 
@@ -925,56 +863,19 @@ func (r *peerCache) reconcilePeer(info *metaInfo) (int, int) {
 	}
 	host := info.SrcAddr
 
-	// Expand the dump into the desired per-target block sets. Whole targets (Length != 0,
-	// Blocks == nil) are expanded to a full bitset, matching addMetaInfo's addTarget.
+	// Expand the dump into the desired per-target block sets, skipping
+	// targets without a bitset.
 	newSet := make(map[string]*bitset.BitSet, len(info.Targets))
-	whole := make(map[string]uint64) // target -> length, for whole targets only
 	for target, tm := range info.Targets {
-		if tm.Length == 0 {
-			if tm.Blocks == nil {
-				continue
-			}
-			newSet[target] = tm.Blocks
-		} else {
-			cnt := utils.GetBlockCount(tm.Length, r.config.blockSize)
-			bs := bitset.New(uint(cnt))
-			for i := uint32(0); i < cnt; i++ {
-				bs.Set(uint(i))
-			}
-			newSet[target] = bs
-			whole[target] = tm.Length
+		if tm.Blocks == nil {
+			logger.Warnf("Skip target %s without block bitset from %s", target, host)
+			continue
 		}
-	}
-
-	// targetMap upkeep for whole targets (parity with addTarget). Lock order: targetMu then
-	// metaMu. On a length mismatch we skip the target, leaving local state untouched.
-	skip := make(map[string]struct{})
-	r.targetMu.Lock()
-	for target, length := range whole {
-		if t, ok := r.targetMap[target]; ok {
-			if t.length != length {
-				logger.Warnf("Announced target %s length %d != local length %d", target, length, t.length)
-				skip[target] = struct{}{}
-				continue
-			}
-			t.nodes[host] = struct{}{}
-		} else {
-			t := &targetInfo{length: length, nodes: make(map[string]struct{})}
-			t.nodes[host] = struct{}{}
-			r.targetMap[target] = t
-		}
+		newSet[target] = tm.Blocks
 	}
 
 	r.metaMu.Lock()
 	old := r.peerMap[host]
-	// Make skipped (length-mismatch) targets a no-op: keep whatever we currently hold.
-	for target := range skip {
-		if bs, ok := old[target]; ok {
-			newSet[target] = bs
-		} else {
-			delete(newSet, target)
-		}
-	}
 
 	var added, removed int
 
@@ -987,15 +888,6 @@ func (r *peerCache) reconcilePeer(info *metaInfo) (int, int) {
 			}
 			r.clearPeerBlock(host, target, uint32(i))
 			removed++
-		}
-		// Peer dropped this target entirely; also purge it from targetMap.
-		if want == nil {
-			if t, ok := r.targetMap[target]; ok {
-				delete(t.nodes, host)
-				if len(t.nodes) == 0 {
-					delete(r.targetMap, target)
-				}
-			}
 		}
 	}
 
@@ -1011,7 +903,6 @@ func (r *peerCache) reconcilePeer(info *metaInfo) (int, int) {
 		}
 	}
 	r.metaMu.Unlock()
-	r.targetMu.Unlock()
 
 	if removed > 0 {
 		logger.Debugf("Reconciled peer %s: added %d, removed %d stale blocks", host, added, removed)

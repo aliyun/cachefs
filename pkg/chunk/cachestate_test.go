@@ -559,8 +559,8 @@ func TestPeerCacheTrackerSnapshot(t *testing.T) {
 }
 
 func TestLocalTrackerSnapshot(t *testing.T) {
-	// /a.txt is partially cached (blocks 0 and 2); /b.txt is fully cached and
-	// dump reports a nil bitset with the target length.
+	// /a.txt is partially cached (blocks 0 and 2); /b.txt has no block bitset
+	// and is skipped.
 	partial := bitset.New(0)
 	partial.Set(0)
 	partial.Set(2)
@@ -568,7 +568,7 @@ func TestLocalTrackerSnapshot(t *testing.T) {
 	bcache.On("dump").Return(&metaInfo{
 		Targets: map[string]*targetMeta{
 			"kp/sp/a.txt": {Blocks: partial},
-			"kp/sp/b.txt": {Length: 10, Blocks: nil}, // BlockSize 4 -> ceil(10/4) = 3 blocks
+			"kp/sp/b.txt": {Blocks: nil}, // no block bitset
 		},
 	})
 	store := &store{
@@ -578,7 +578,7 @@ func TestLocalTrackerSnapshot(t *testing.T) {
 	}
 
 	out := store.localTrackerSnapshot(nil)
-	require.Len(t, out, 2)
+	require.Len(t, out, 1)
 
 	// Partial target: only the local node, blocks 0 and 2 set, block 1 clear.
 	a := out["/a.txt"]
@@ -587,13 +587,6 @@ func TestLocalTrackerSnapshot(t *testing.T) {
 	assert.True(t, a["self:7711"].Test(0))
 	assert.False(t, a["self:7711"].Test(1))
 	assert.True(t, a["self:7711"].Test(2))
-
-	// Fully-cached target expanded to blocks [0,3): 0,1,2 set, 3 clear.
-	b := out["/b.txt"]["self:7711"]
-	assert.True(t, b.Test(0))
-	assert.True(t, b.Test(1))
-	assert.True(t, b.Test(2))
-	assert.False(t, b.Test(3))
 
 	// Prefix filter keeps only the matching target.
 	out = store.localTrackerSnapshot([]string{"/a.txt"})

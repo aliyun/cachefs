@@ -138,7 +138,7 @@ func TestHandleSerfUserEvent(t *testing.T) {
 		SrcAddr:   "192.168.1.1:5678",
 		BlockSize: 1024,
 		Targets: map[string]*targetMeta{
-			"test_target": {Length: 1024},
+			"test_target": {Blocks: bitset.New(1)},
 		},
 	}
 	payload, _ := json.Marshal(info)
@@ -173,7 +173,7 @@ func TestHandleSerfUserEvent(t *testing.T) {
 	localInfo := &metaInfo{
 		SrcAddr:   "127.0.0.1:1234",
 		BlockSize: 1024,
-		Targets:   map[string]*targetMeta{"test": {Length: 1024}},
+		Targets:   map[string]*targetMeta{"test": {Blocks: bitset.New(1)}},
 	}
 	localPayload, _ := json.Marshal(localInfo)
 	cache.serfUser.UserEventCh <- serf.UserEvent{
@@ -197,7 +197,7 @@ func TestHandleSerfUserEvent(t *testing.T) {
 	nonMemberInfo := &metaInfo{
 		SrcAddr:   "192.168.99.99:5678", // Not in member list
 		BlockSize: 1024,
-		Targets:   map[string]*targetMeta{"test": {Length: 1024}},
+		Targets:   map[string]*targetMeta{"test": {Blocks: bitset.New(1)}},
 	}
 	nonMemberPayload, _ := json.Marshal(nonMemberInfo)
 	cache.serfUser.UserEventCh <- serf.UserEvent{
@@ -788,7 +788,6 @@ func TestHandleSerfMemberLeaveEvent(t *testing.T) {
 		transport: &mockExchangeTransport{},
 		metaMap:   make(map[string]map[uint32]map[string]struct{}),
 		peerMap:   make(map[string]map[string]*bitset.BitSet),
-		targetMap: make(map[string]*targetInfo),
 		seeders:   make(map[string]struct{}),
 		stopCh:    make(chan struct{}),
 	}
@@ -796,14 +795,6 @@ func TestHandleSerfMemberLeaveEvent(t *testing.T) {
 	// Add test data (via setPeerBlock so metaMap and peerMap stay consistent).
 	cache.setPeerBlock("192.168.1.1:5678", "test_target", 0)
 	cache.setPeerBlock("192.168.1.2:5678", "test_target", 0)
-
-	cache.targetMap["test_target"] = &targetInfo{
-		length: 1024,
-		nodes: map[string]struct{}{
-			"192.168.1.1:5678": {},
-			"192.168.1.2:5678": {},
-		},
-	}
 
 	cache.seeders["192.168.1.1:5678"] = struct{}{}
 	cache.seeders["192.168.1.2:5678"] = struct{}{}
@@ -825,11 +816,6 @@ func TestHandleSerfMemberLeaveEvent(t *testing.T) {
 	cache.metaMu.Unlock()
 	assert.False(t, exists)
 
-	cache.targetMu.Lock()
-	_, exists = cache.targetMap["test_target"].nodes["192.168.1.1:5678"]
-	cache.targetMu.Unlock()
-	assert.False(t, exists)
-
 	// Verify seeder was removed
 	cache.seederMu.Lock()
 	_, exists = cache.seeders["192.168.1.1:5678"]
@@ -840,11 +826,6 @@ func TestHandleSerfMemberLeaveEvent(t *testing.T) {
 	cache.metaMu.Lock()
 	_, exists = cache.metaMap["test_target"][0]["192.168.1.2:5678"]
 	cache.metaMu.Unlock()
-	assert.True(t, exists)
-
-	cache.targetMu.Lock()
-	_, exists = cache.targetMap["test_target"].nodes["192.168.1.2:5678"]
-	cache.targetMu.Unlock()
 	assert.True(t, exists)
 
 	cache.seederMu.Lock()
@@ -873,7 +854,7 @@ func TestHandleSerfMemberRdmaGroup(t *testing.T) {
 			},
 			transport: &transport{config: &remoteCacheConfig{rdmaGroup: group}},
 			metaMap:   make(map[string]map[uint32]map[string]struct{}), peerMap: make(map[string]map[string]*bitset.BitSet),
-			targetMap: make(map[string]*targetInfo), seeders: make(map[string]struct{}),
+			seeders:    make(map[string]struct{}),
 			exchangeCh: make(chan string, exchangeTrackerChSize), exchangeDoneCh: make(chan struct{}), stopCh: make(chan struct{}),
 		}
 		go cache.handleSerfMemberJoinEvent()
@@ -906,9 +887,8 @@ func TestHandleSerfMemberRdmaGroup(t *testing.T) {
 
 func TestCleanupMember(t *testing.T) {
 	cache := &peerCache{
-		metaMap:   make(map[string]map[uint32]map[string]struct{}),
-		peerMap:   make(map[string]map[string]*bitset.BitSet),
-		targetMap: make(map[string]*targetInfo),
+		metaMap: make(map[string]map[uint32]map[string]struct{}),
+		peerMap: make(map[string]map[string]*bitset.BitSet),
 	}
 
 	// Add test data (via setPeerBlock so metaMap and peerMap stay consistent):
@@ -917,29 +897,14 @@ func TestCleanupMember(t *testing.T) {
 	cache.setPeerBlock("192.168.1.2:5678", "test_target", 0)
 	cache.setPeerBlock("192.168.1.1:5678", "test_target", 1)
 
-	cache.targetMap["test_target"] = &targetInfo{
-		length: 1024,
-		nodes: map[string]struct{}{
-			"192.168.1.1:5678": {},
-			"192.168.1.2:5678": {},
-		},
-	}
-
 	// Add another target with only the member to be deleted
 	cache.setPeerBlock("192.168.1.1:5678", "target2", 0)
-	cache.targetMap["target2"] = &targetInfo{
-		length: 2048,
-		nodes: map[string]struct{}{
-			"192.168.1.1:5678": {},
-		},
-	}
 
 	// Perform cleanup
-	rmblk, rmtarget := cache.cleanupMember("192.168.1.1:5678")
+	rmblk := cache.cleanupMember("192.168.1.1:5678")
 
 	// Verify return values
-	assert.Equal(t, 3, rmblk)    // Deleted from 3 blocks
-	assert.Equal(t, 2, rmtarget) // Deleted from 2 targets
+	assert.Equal(t, 3, rmblk) // Deleted from 3 blocks
 
 	// Verify correct data structure cleanup
 	cache.metaMu.Lock()
@@ -954,17 +919,7 @@ func TestCleanupMember(t *testing.T) {
 	assert.NotContains(t, cache.metaMap, "target2")
 	cache.metaMu.Unlock()
 
-	cache.targetMu.Lock()
-	// test_target should still exist but only with 192.168.1.2:5678
-	assert.Len(t, cache.targetMap["test_target"].nodes, 1)
-	assert.Contains(t, cache.targetMap["test_target"].nodes, "192.168.1.2:5678")
-
-	// target2 should be completely deleted
-	assert.NotContains(t, cache.targetMap, "target2")
-	cache.targetMu.Unlock()
-
 	// Test cleanup of non-existent member
-	rmblk, rmtarget = cache.cleanupMember("192.168.99.99:5678")
+	rmblk = cache.cleanupMember("192.168.99.99:5678")
 	assert.Equal(t, 0, rmblk)
-	assert.Equal(t, 0, rmtarget)
 }

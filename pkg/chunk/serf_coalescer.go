@@ -19,9 +19,7 @@ package chunk
 import (
 	"encoding/json"
 
-	"github.com/aliyun/cachefs/pkg/utils"
 	"github.com/eryugey/serf/serf"
-	"github.com/willf/bitset"
 )
 
 type userEventCoalescer struct {
@@ -93,30 +91,18 @@ func (c *userEventCoalescer) Coalesce(e serf.Event) {
 	case announceEvent, compAnnounceEvent:
 		// Merge new announce events with existing events
 		for target, remoteTm := range info.Targets {
-			if remoteTm.Blocks != nil {
-				localTm, ok := announces.Targets[target]
-				if !ok {
-					announces.Targets[target] = &targetMeta{
-						Blocks: remoteTm.Blocks.Clone(),
-					}
-				} else {
-					if localTm.Length == 0 {
-						localTm.Length = remoteTm.Length
-					}
-					localTm.Blocks.InPlaceUnion(remoteTm.Blocks)
+			// Skip targets without a block bitset.
+			if remoteTm.Blocks == nil {
+				logger.Warnf("Coalescer skip target %s without block bitset", target)
+				continue
+			}
+			localTm, ok := announces.Targets[target]
+			if !ok {
+				announces.Targets[target] = &targetMeta{
+					Blocks: remoteTm.Blocks.Clone(),
 				}
-			} else if remoteTm.Length != 0 {
-				localTm, ok := announces.Targets[target]
-				if !ok {
-					blkcnt := utils.GetBlockCount(remoteTm.Length, announces.BlockSize)
-					announces.Targets[target] = &targetMeta{
-						Length: remoteTm.Length,
-						Blocks: bitset.New(uint(blkcnt)).ClearAll().Complement(),
-					}
-				} else {
-					localTm.Length = remoteTm.Length
-					localTm.Blocks.ClearAll().Complement()
-				}
+			} else {
+				localTm.Blocks.InPlaceUnion(remoteTm.Blocks)
 			}
 		}
 
@@ -137,18 +123,17 @@ func (c *userEventCoalescer) Coalesce(e serf.Event) {
 	case revokeEvent, compRevokeEvent:
 		// Merge new revoke events with existing events
 		for target, remoteTm := range info.Targets {
-			if remoteTm.Blocks != nil {
-				localTm, ok := revokes.Targets[target]
-				if !ok {
-					revokes.Targets[target] = &targetMeta{
-						Blocks: remoteTm.Blocks.Clone(),
-					}
-				} else {
-					if localTm.Length == 0 {
-						localTm.Length = remoteTm.Length
-					}
-					localTm.Blocks.InPlaceUnion(remoteTm.Blocks)
+			if remoteTm.Blocks == nil {
+				logger.Warnf("Coalescer skip target %s without block bitset", target)
+				continue
+			}
+			localTm, ok := revokes.Targets[target]
+			if !ok {
+				revokes.Targets[target] = &targetMeta{
+					Blocks: remoteTm.Blocks.Clone(),
 				}
+			} else {
+				localTm.Blocks.InPlaceUnion(remoteTm.Blocks)
 			}
 		}
 

@@ -228,12 +228,12 @@ type MockRemoteCache struct {
 	mock.Mock
 }
 
-func (m *MockRemoteCache) announce(target string, length uint64, nrblk uint32) {
-	m.Called(target, length, nrblk)
+func (m *MockRemoteCache) announce(target string, nrblk uint32) {
+	m.Called(target, nrblk)
 }
 
-func (m *MockRemoteCache) revoke(target string, length uint64, nrblk uint32) {
-	m.Called(target, length, nrblk)
+func (m *MockRemoteCache) revoke(target string, nrblk uint32) {
+	m.Called(target, nrblk)
 }
 
 func (m *MockRemoteCache) load(ctx context.Context, target string, nrblk, blklen uint32) (*Page, error) {
@@ -316,16 +316,6 @@ func (m *MockLocalCache) prepareBlockFile(target string, blk uint32, size uint32
 		return file, args.Error(1)
 	}
 	return nil, args.Error(1)
-}
-
-func (m *MockLocalCache) prepareFile(target string, length uint64) error {
-	args := m.Called(target, length)
-	return args.Error(0)
-}
-
-func (m *MockLocalCache) commitFile(target string) error {
-	args := m.Called(target)
-	return args.Error(0)
 }
 
 func (m *MockLocalCache) commitBlockFile(target string, blk uint32, commit bool) error {

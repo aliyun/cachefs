@@ -253,43 +253,6 @@ func (d *daemon) CmtBlock(req *Req) (*RespInfo, uint8) {
 	return &info, STS_OK
 }
 
-func (d *daemon) Prepare(req *Req) (*RespInfo, uint8) {
-	reqInfo := req.Info[0]
-	logger.Debugf("Daemon Prepare %v", reqInfo)
-	target := d.store.genTarget(reqInfo.Target)
-	length := reqInfo.Length
-	info := RespInfo{}
-
-	err := d.store.bcache.prepareFile(target, length)
-	if err != nil {
-		info.Message = err.Error()
-		if err == ErrExists {
-			return &info, STS_EXISTS
-		} else {
-			return &info, STS_FAIL
-		}
-	}
-	return &info, STS_OK
-}
-
-func (d *daemon) Commit(req *Req) (*RespInfo, uint8) {
-	reqInfo := req.Info[0]
-	logger.Debugf("Daemon Commit %v", reqInfo)
-	target := d.store.genTarget(reqInfo.Target)
-	info := RespInfo{}
-
-	err := d.store.bcache.commitFile(target)
-	if err != nil {
-		info.Message = err.Error()
-		if err == ErrNotFound {
-			return &info, STS_NOTFOUND
-		} else {
-			return &info, STS_FAIL
-		}
-	}
-	return &info, STS_OK
-}
-
 // Get block size of daemon
 func (d *daemon) GetBlockSize() (*RespInfo, uint8) {
 	logger.Debug("Daemon GetBlockSize")
