@@ -772,7 +772,7 @@ sanity_test()
 	# update subpath.txt, should trigger cache reload
 	echo "/fsmark" > /tmp/subpaths.txt
 	sleep 2
-	run_test "reload_cache_event" 0 'grep "triggered by reload event" $main_log'
+	run_test "reload_cache_event" 0 'grep "triggered by local request" $main_log'
 	run_test "reload_cache_evict" 0 'grep "Evicted" $main_log'
 	umount $mnt
 	run_test "reload_cache_log_check" 1 grep WARNING $main_log
@@ -1927,6 +1927,45 @@ integration_test()
 	umount $peer_mnt
 	kill $pid || true
 	wait $pid
+
+	#
+	# IT14: split a broadcast preload with long file names.
+	# Two members are required because a single-node Serf cluster does not really broadcast.
+	#
+	log "IT14: broadcast preload split and metrics"
+	local split_src=$source_dir/serf-split
+	local split_name
+	local -a split_paths=()
+	rm -rf $split_src
+	mkdir -p $split_src
+	for i in {1..12}; do
+		printf -v split_name 'f%02d-%0190d' "$i" 0
+		truncate -s 1 $split_src/$split_name
+		split_paths+=("$mnt/serf-split/$split_name")
+	done
+
+	$here/cachefs cache $options --source-dir $source_dir --cache-dir memory cachefs $mnt > >(tee $main_log) 2>&1 &
+	pid=$!
+	wait_mount $mnt
+	$here/cachefs cache $peer_options --source-dir $source_dir --cache-dir memory cachefs $peer_mnt > >(tee $peer_log) 2>&1 &
+	pid="$pid $!"
+	wait_mount $peer_mnt
+
+	check_stat_value "IT14: main has two Serf members" "cachefs_peer_count" "==" 2 $mnt/.stats 10
+	check_stat_value "IT14: peer has two Serf members" "cachefs_peer_count" "==" 2 $peer_mnt/.stats 10
+	check_stat_value "IT14: initial split total" "cachefs_serf_broadcast_splits_total" "==" 0 $mnt/.stats
+	run_test "IT14: broadcast long preload paths" 0 $here/cachefs preload -b "${split_paths[@]}"
+	check_stat_value "IT14: split total increased" "cachefs_serf_broadcast_splits_total" ">" 0 $mnt/.stats
+	check_stat_value "IT14: preload split count increased" "cachefs_serf_broadcast_splits_vfs-preload" ">" 0 $mnt/.stats
+	check_stat_value "IT14: announce split count increased" "cachefs_serf_broadcast_splits_store-announce" ">" 0 $mnt/.stats 2
+	check_stat_value "IT14: peer loaded split preload" "cachefs_source_reads" ">" 0 $peer_mnt/.stats 10
+	run_test "IT14: peer received split preload" 0 'grep "Received preload broadcast from" $peer_log'
+
+	umount $mnt
+	umount $peer_mnt
+	kill $pid || true
+	wait $pid
+	rm -rf $split_src
 }
 
 # Checks whether OOT FUSE module is supported.

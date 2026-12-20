@@ -28,9 +28,41 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mattn/go-isatty"
 )
+
+// JSONStringSize returns the number of bytes produced by encoding/json.Marshal
+// for s, including the surrounding quotes. It accounts for JSON escaping,
+// default HTML escaping, and replacement of invalid UTF-8 with \ufffd.
+// Array or object separators are not included.
+func JSONStringSize(s string) int {
+	size := 2
+	for len(s) > 0 {
+		r, n := utf8.DecodeRuneInString(s)
+		s = s[n:]
+		switch r {
+		case '"', '\\', '\b', '\f', '\n', '\r', '\t':
+			size += 2
+		case '<', '>', '&', '\u2028', '\u2029':
+			size += 6
+		case utf8.RuneError:
+			if n == 1 {
+				size += 6
+			} else {
+				size += n
+			}
+		default:
+			if r < ' ' {
+				size += 6
+			} else {
+				size += n
+			}
+		}
+	}
+	return size
+}
 
 // Min returns min of 2 int
 func Min(a, b int) int {

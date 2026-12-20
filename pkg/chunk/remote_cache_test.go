@@ -18,6 +18,7 @@ package chunk
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -25,8 +26,10 @@ import (
 	"time"
 
 	"github.com/aliyun/cachefs/pkg/metric"
+	ss "github.com/aliyun/cachefs/pkg/serf"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/willf/bitset"
 )
 
@@ -46,8 +49,8 @@ func TestAnnounce(t *testing.T) {
 		return
 	}
 
-	if !ptm.target.Blocks.Test(uint(nrblk)) {
-		t.Errorf("Expected block number '%d' to be set in the bitset", nrblk)
+	if _, ok := ptm.blocks[nrblk]; !ok {
+		t.Errorf("Expected block number '%d' to be pending", nrblk)
 	}
 }
 
@@ -67,8 +70,74 @@ func TestRevoke(t *testing.T) {
 		return
 	}
 
-	if !ptm.target.Blocks.Test(uint(nrblk)) {
-		t.Errorf("Expected block number '%d' to be set in the bitset", nrblk)
+	if _, ok := ptm.blocks[nrblk]; !ok {
+		t.Errorf("Expected block number '%d' to be pending", nrblk)
+	}
+}
+
+// Pending events deduplicate blocks and flush by block count, age, or target count.
+func TestPendingEvents(t *testing.T) {
+	pending := make(map[string]*pendingTargetMeta)
+	var mu sync.Mutex
+	for i := uint32(0); i < 9; i++ {
+		addPendingEvents(&mu, pending, nil, "file", i)
+	}
+	addPendingEvents(&mu, pending, nil, "file", 8)
+	require.Len(t, pending["file"].blocks, 9)
+	assert.Empty(t, takePendingEvents(&mu, pending), "fewer than 10 fresh blocks remain pending")
+
+	addPendingEvents(&mu, pending, nil, "file", 9)
+	batch := takePendingEvents(&mu, pending)
+	require.Len(t, batch, 1)
+	assert.True(t, bitsetOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9).Equal(batch["file"].Blocks))
+	assert.Empty(t, pending)
+
+	for i := 0; i < 11; i++ {
+		target := fmt.Sprintf("old-%d", i)
+		addPendingEvents(&mu, pending, nil, target, 1)
+		pending[target].ctime = time.Now().Add(-2 * ss.GossipInterval)
+	}
+	assert.Len(t, takePendingEvents(&mu, pending), 10, "a batch contains at most 10 targets")
+	assert.Len(t, pending, 1)
+	assert.Len(t, takePendingEvents(&mu, pending), 1, "old targets flush without 10 blocks")
+}
+
+// A full channel blocks batches without dropping them; stop interrupts the wait.
+func TestScanPendingEvents(t *testing.T) {
+	r := &peerCache{
+		config:          &remoteCacheConfig{},
+		stopCh:          make(chan struct{}),
+		announceCh:      make(chan *metaInfo, 1),
+		revokeCh:        make(chan *metaInfo, 1),
+		announceReady:   make(chan struct{}),
+		pendingAnnounce: make(map[string]*pendingTargetMeta),
+		pendingRevoke:   make(map[string]*pendingTargetMeta),
+	}
+	close(r.announceReady)
+	for i := 0; i < 11; i++ {
+		target := fmt.Sprintf("old-%d", i)
+		addPendingEvents(&r.announceMu, r.pendingAnnounce, r.stopCh, target, 1)
+		r.pendingAnnounce[target].ctime = time.Now().Add(-2 * ss.GossipInterval)
+	}
+	r.scanPendingEvents()
+	require.Eventually(t, func() bool { return len(r.announceCh) == 1 }, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		r.announceMu.Lock()
+		defer r.announceMu.Unlock()
+		return len(r.pendingAnnounce) == 0
+	}, 2*time.Second, 10*time.Millisecond, "the second batch is waiting on the full channel")
+	assert.Len(t, r.announceCh, 1, "a full channel must not drop batches")
+
+	stopped := make(chan struct{})
+	go func() {
+		r.stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Error("stop did not interrupt the blocked pending-event scanner")
+		return
 	}
 }
 
@@ -88,55 +157,118 @@ func TestConfigChecksumEnabled(t *testing.T) {
 	}
 }
 
-func createMetaInfo() *metaInfo {
-	return &metaInfo{
-		SrcAddr:   "127.0.0.1",
-		BlockSize: 4096,
-		Targets: map[string]*targetMeta{
-			"file1": {
-				Blocks: bitset.New(3),
-			},
-		},
-	}
-}
-
-// Only run through
 func TestServeAnnounce(t *testing.T) {
-	cache := &peerCache{
-		config:        &remoteCacheConfig{},
-		announceCh:    make(chan *metaInfo),
-		stopCh:        make(chan struct{}),
-		metaMap:       make(map[string]map[uint32]map[string]struct{}),
-		announceReady: make(chan struct{}),
+	const local = "localhost:9000"
+	sent := make(chan []byte, 1)
+	r := &peerCache{
+		config: &remoteCacheConfig{localAddr: local, blockSize: 4096},
+		serf: &MockSerfService{broadcastFn: func(_ string, payload []byte) error {
+			sent <- payload
+			return nil
+		}},
+		serfUser:        &ss.SerfUser{ReadyCh: make(chan struct{})},
+		stopCh:          make(chan struct{}),
+		announceCh:      make(chan *metaInfo, 8),
+		revokeCh:        make(chan *metaInfo, 8),
+		announceReady:   make(chan struct{}),
+		pendingAnnounce: make(map[string]*pendingTargetMeta),
+		pendingRevoke:   make(map[string]*pendingTargetMeta),
+		metaMap:         make(map[string]map[uint32]map[string]struct{}),
+		peerMap:         make(map[string]map[string]*bitset.BitSet),
 	}
+	r.announceBC = r.newBroadcaster(announceEvent)
+	t.Cleanup(r.stop)
 
-	go cache.serveAnnounce()
+	r.announce("file1", 1)
+	r.announce("file1", 65)
+	r.announce("file1", 1)
+	r.announce("file2", 0)
+	r.announceMu.Lock()
+	require.Len(t, r.pendingAnnounce["file1"].blocks, 2, "duplicate block numbers are coalesced")
+	r.announceMu.Unlock()
+	assert.Empty(t, r.findCandidates("file1", 1, 0, false))
+	close(r.serfUser.ReadyCh)
+	go r.serveAnnounce()
+	r.scanPendingEvents()
 
-	meta := createMetaInfo()
-	cache.announceCh <- meta
-
-	time.Sleep(100 * time.Millisecond)
-
-	cache.metaMu.Lock()
-	defer cache.metaMu.Unlock()
-	_, exists := cache.metaMap["file1"]
-	assert.False(t, exists)
+	select {
+	case payload := <-sent:
+		assert.LessOrEqual(t, ss.UserEventSize(announceEvent, payload), ss.UserEventSizeLimit)
+		var info metaInfo
+		require.NoError(t, json.Unmarshal(payload, &info))
+		assert.Equal(t, local, info.SrcAddr)
+		assert.Equal(t, r.config.blockSize, info.BlockSize)
+		want := map[string]*bitset.BitSet{"file1": bitsetOf(1, 65), "file2": bitsetOf(0)}
+		require.Len(t, info.Targets, len(want))
+		for target, bs := range want {
+			require.Contains(t, info.Targets, target)
+			assert.True(t, bs.Equal(info.Targets[target].Blocks), target)
+		}
+		r.metaMu.RLock()
+		for target, bs := range want {
+			assert.True(t, bs.Equal(r.peerMap[local][target]), target)
+		}
+		r.metaMu.RUnlock()
+	case <-time.After(2 * time.Second):
+		t.Error("no announce broadcast")
+		return
+	}
+	assert.Equal(t, []string{local}, r.findCandidates("file1", 1, 0, false))
+	assert.Equal(t, []string{local}, r.findCandidates("file1", 65, 0, false))
+	assert.Empty(t, r.findCandidates("file1", 1, 0, true))
 }
 
-// Only run through
 func TestServeRevoke(t *testing.T) {
-	cache := &peerCache{
-		config:   &remoteCacheConfig{},
-		revokeCh: make(chan *metaInfo),
-		stopCh:   make(chan struct{}),
-		metaMap:  make(map[string]map[uint32]map[string]struct{}),
+	const local = "localhost:9000"
+	sent := make(chan []byte, 1)
+	r := &peerCache{
+		config: &remoteCacheConfig{localAddr: local, blockSize: 4096},
+		serf: &MockSerfService{broadcastFn: func(_ string, payload []byte) error {
+			sent <- payload
+			return nil
+		}},
+		stopCh:        make(chan struct{}),
+		announceCh:    make(chan *metaInfo, 8),
+		revokeCh:      make(chan *metaInfo, 8),
+		announceReady: make(chan struct{}),
+		pendingRevoke: make(map[string]*pendingTargetMeta),
+		metaMap:       make(map[string]map[uint32]map[string]struct{}),
+		peerMap:       make(map[string]map[string]*bitset.BitSet),
 	}
+	r.revokeBC = r.newBroadcaster(revokeEvent)
+	t.Cleanup(r.stop)
+	r.setPeerBlock(local, "file1", 1)
+	r.setPeerBlock(local, "file1", 65)
+	r.setPeerBlock(local, "file2", 0)
 
-	go cache.serveRevoke()
+	r.revoke("file1", 1)
+	r.revoke("file1", 65)
+	r.revoke("file2", 0)
+	close(r.announceReady)
+	go r.serveRevoke()
+	r.scanPendingEvents()
 
-	meta := createMetaInfo()
-	cache.revokeCh <- meta
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case payload := <-sent:
+		assert.LessOrEqual(t, ss.UserEventSize(revokeEvent, payload), ss.UserEventSizeLimit)
+		var info metaInfo
+		require.NoError(t, json.Unmarshal(payload, &info))
+		assert.Equal(t, local, info.SrcAddr)
+		assert.Equal(t, r.config.blockSize, info.BlockSize)
+		want := map[string]*bitset.BitSet{"file1": bitsetOf(1, 65), "file2": bitsetOf(0)}
+		require.Len(t, info.Targets, len(want))
+		for target, bs := range want {
+			require.Contains(t, info.Targets, target)
+			assert.True(t, bs.Equal(info.Targets[target].Blocks), target)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("no revoke broadcast")
+		return
+	}
+	r.metaMu.RLock()
+	assert.Empty(t, r.metaMap)
+	assert.Empty(t, r.peerMap)
+	r.metaMu.RUnlock()
 }
 
 type peerLoadTransport struct {
@@ -593,21 +725,21 @@ func TestPendingTargetMeta(t *testing.T) {
 	pending := make(map[string]*pendingTargetMeta)
 
 	// Add a block to a target
-	addPendingEvents(&mu, pending, "test_target", 5)
+	addPendingEvents(&mu, pending, nil, "test_target", 5)
 	assert.Contains(t, pending, "test_target")
-	assert.NotNil(t, pending["test_target"].target.Blocks)
-	assert.True(t, pending["test_target"].target.Blocks.Test(5))
+	assert.NotNil(t, pending["test_target"].blocks)
+	assert.Contains(t, pending["test_target"].blocks, uint32(5))
 
 	// Add another block to the same target
-	addPendingEvents(&mu, pending, "test_target", 10)
-	assert.True(t, pending["test_target"].target.Blocks.Test(5))
-	assert.True(t, pending["test_target"].target.Blocks.Test(10))
+	addPendingEvents(&mu, pending, nil, "test_target", 10)
+	assert.Contains(t, pending["test_target"].blocks, uint32(5))
+	assert.Contains(t, pending["test_target"].blocks, uint32(10))
 
 	// Block 0 is a regular announce
-	addPendingEvents(&mu, pending, "first_target", 0)
+	addPendingEvents(&mu, pending, nil, "first_target", 0)
 	assert.Contains(t, pending, "first_target")
-	assert.NotNil(t, pending["first_target"].target.Blocks)
-	assert.True(t, pending["first_target"].target.Blocks.Test(0))
+	assert.NotNil(t, pending["first_target"].blocks)
+	assert.Contains(t, pending["first_target"].blocks, uint32(0))
 }
 
 func TestAddMetaInfo(t *testing.T) {

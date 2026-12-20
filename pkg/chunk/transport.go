@@ -338,7 +338,12 @@ func (t *transport) load(ctx context.Context, addr, target string, blk, blklen u
 func (t *transport) getMetaDump() *metaInfo {
 	info := t.store.bcache.dump()
 	if info == nil {
-		return nil
+		// After the last cached block is removed, an empty dump tells peers to delete
+		// this node's old tracker entries.
+		info = &metaInfo{}
+	}
+	if info.Targets == nil {
+		info.Targets = make(map[string]*targetMeta)
 	}
 	info.SrcAddr = t.config.localAddr
 	info.BlockSize = t.config.blockSize

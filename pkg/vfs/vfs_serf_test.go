@@ -17,14 +17,19 @@
 package vfs
 
 import (
+	"bytes"
 	"encoding/json"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/aliyun/cachefs/pkg/meta"
 	ss "github.com/aliyun/cachefs/pkg/serf"
+	"github.com/aliyun/cachefs/pkg/utils"
 	"github.com/eryugey/serf/serf"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type MockSerfService struct {
@@ -33,6 +38,7 @@ type MockSerfService struct {
 	rawMembers    []string
 	memberCount   int
 	broadcastErr  error
+	broadcasts    []serf.UserEvent
 	lastBroadcast struct {
 		name    string
 		payload []byte
@@ -42,6 +48,7 @@ type MockSerfService struct {
 func (m *MockSerfService) BroadCast(name string, payload []byte) error {
 	m.lastBroadcast.name = name
 	m.lastBroadcast.payload = payload
+	m.broadcasts = append(m.broadcasts, serf.UserEvent{Name: name, Payload: payload})
 	return m.broadcastErr
 }
 
@@ -129,7 +136,7 @@ func TestIsValidUserEvent(t *testing.T) {
 	}
 }
 
-func Test_BroadCast(t *testing.T) {
+func TestBroadCast(t *testing.T) {
 	tests := []struct {
 		name        string
 		setupCache  func() *Cachefs
@@ -184,7 +191,7 @@ func Test_BroadCast(t *testing.T) {
 				Paths:   []string{"/test"},
 			},
 			wantErr:     true,
-			expectedErr: syscall.EIO,
+			expectedErr: ss.ErrBroadcastFailed,
 		},
 		{
 			name: "empty paths",
@@ -200,6 +207,32 @@ func Test_BroadCast(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "set cache",
+			setupCache: func() *Cachefs {
+				return &Cachefs{
+					serf: &MockSerfService{},
+				}
+			},
+			typ: setCacheEvent,
+			info: &serfInfo{
+				SrcAddr:        "192.168.1.1:5678",
+				CacheSize:      1024,
+				BurstCacheSize: 2048,
+			},
+			wantErr: false,
+		},
+		{
+			name: "unknown event",
+			setupCache: func() *Cachefs {
+				return &Cachefs{
+					serf: &MockSerfService{},
+				}
+			},
+			typ:     "unknown",
+			info:    &serfInfo{},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -209,8 +242,11 @@ func Test_BroadCast(t *testing.T) {
 
 			if tt.wantErr {
 				assert.Error(t, err)
+				if tt.typ == "unknown" {
+					assert.Empty(t, cache.serf.(*MockSerfService).broadcasts)
+				}
 				if tt.expectedErr != nil {
-					assert.Equal(t, tt.expectedErr, err)
+					assert.ErrorIs(t, err, tt.expectedErr)
 				}
 			} else {
 				assert.NoError(t, err)
@@ -224,10 +260,90 @@ func Test_BroadCast(t *testing.T) {
 					assert.NoError(t, err)
 					assert.Equal(t, tt.info.SrcAddr, info.SrcAddr)
 					assert.Equal(t, tt.info.Paths, info.Paths)
+					if tt.typ == setCacheEvent {
+						assert.Equal(t, tt.info.CacheSize, info.CacheSize)
+						assert.Equal(t, tt.info.BurstCacheSize, info.BurstCacheSize)
+					}
 				}
 			}
 		})
 	}
+
+	t.Run("split paths", func(t *testing.T) {
+		paths := []string{
+			"/" + strings.Repeat("a", 520),
+			"/" + strings.Repeat("<", 85), // JSON escaping increases the encoded size.
+			"/" + strings.Repeat("c", 520),
+		}
+		for _, name := range []string{clearEvent, preloadEvent} {
+			t.Run(name, func(t *testing.T) {
+				mock := &MockSerfService{}
+				c := &Cachefs{serf: mock}
+				info := serfInfo{
+					SrcAddr:    mock.LocalAddr(),
+					Paths:      paths,
+					ClearBurst: name == clearEvent,
+					LoadAll:    name == preloadEvent,
+					Force:      name == preloadEvent,
+				}
+				require.NoError(t, c.broadCast(name, &info))
+				require.Greater(t, len(mock.broadcasts), 1)
+				require.False(t, info.BTime.IsZero())
+				var gotPaths []string
+				for _, ev := range mock.broadcasts {
+					assert.Equal(t, name, ev.Name)
+					assert.LessOrEqual(t, ss.UserEventSize(ev.Name, ev.Payload), ss.UserEventSizeLimit)
+					var got serfInfo
+					require.NoError(t, json.Unmarshal(ev.Payload, &got))
+					require.NotEmpty(t, got.Paths)
+					gotPaths = append(gotPaths, got.Paths...)
+					want := info
+					want.Paths = got.Paths
+					assert.Equal(t, want, got)
+				}
+				assert.Equal(t, paths, gotPaths)
+			})
+		}
+	})
+
+	t.Run("preload without paths", func(t *testing.T) {
+		info := serfInfo{Cancel: true, Paths: []string{}}
+		mock := &MockSerfService{}
+		c := &Cachefs{serf: mock}
+		require.NoError(t, c.broadCast(preloadEvent, &info))
+		require.Len(t, mock.broadcasts, 1)
+		assert.Equal(t, preloadEvent, mock.broadcasts[0].Name)
+		var got serfInfo
+		require.NoError(t, json.Unmarshal(mock.broadcasts[0].Payload, &got))
+		assert.Equal(t, info, got)
+	})
+
+	// A failed preload broadcast still submits the local request.
+	t.Run("command failure", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			serf ss.SerfService
+			want syscall.Errno
+		}{
+			{"service missing", nil, syscall.EAGAIN},
+			{"send fails", &MockSerfService{broadcastErr: syscall.EIO}, syscall.EIO},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := &Cachefs{serf: tc.serf, preloadState: &preloadState{loadCh: make(chan *loadReq, 1)}}
+				path := "/test"
+				wb := utils.NewBuffer(uint32(12 + len(path)))
+				wb.Put32(uint32(len(path)))
+				wb.Put([]byte(path))
+				wb.Put([]byte{1, 1, 0, 0, 0}) // background, broadcast, loadAll, force, cancel
+				wb.Put([]byte{0, 0, 0})       // padding
+				var out bytes.Buffer
+				c.handleCmdPreload(meta.NewContext(1, 1, nil), utils.ReadBuffer(wb.Bytes()), &out)
+				assert.Equal(t, []byte{byte(tc.want)}, out.Bytes())
+				require.Len(t, c.preloadState.loadCh, 1)
+				assert.Equal(t, []string{path}, (<-c.preloadState.loadCh).paths)
+			})
+		}
+	})
 }
 
 func Test_FromLocal(t *testing.T) {

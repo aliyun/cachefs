@@ -110,7 +110,7 @@ func setupSerfConfig(cfg *SerfConfig, coalescer serf.Coalescer, filterer serf.Ev
 	conf.EventBuffer = EventQueueDepth
 	conf.MaxQueueDepth = EventQueueDepth
 	conf.QueueDepthWarning = EventQueueDepth * 3 / 4
-	conf.UserEventSizeLimit = serf.UserEventSizeLimit
+	conf.UserEventSizeLimit = UserEventSizeLimit
 	conf.MemberlistConfig = memberlistConf
 	conf.EventCh = eventCh
 	conf.LogOutput = logOutput

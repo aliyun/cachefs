@@ -18,6 +18,7 @@ package chunk
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"math"
 	"math/rand"
@@ -54,6 +55,8 @@ var supportedSerfEvents = []string{
 	compRevokeEvent,
 }
 
+type broadCaster = ss.Broadcaster[metaInfo, targetBlocks]
+
 func init() {
 	exchangeFanout = utils.GetEnvInt("CFS_EXCHANGE_FANOUT", exchangeFanout, 1)
 }
@@ -69,20 +72,79 @@ func isValidUserEvent(eventName string) bool {
 	}
 }
 
-func (r *peerCache) broadCast(typ string, info *metaInfo) {
-	payload, err := json.Marshal(info)
-	if err != nil {
-		logger.Warnf("Failed to marshal meta info %s:%v: %s", typ, info, err)
-		return
-	}
+// If a `metaInfo` is too large for one Serf event, its `Targets` map is split into
+// several events. serfEventEntrySize returns the JSON size of one target and its
+// `Blocks`. The broadcaster uses this size to decide which targets go in each event.
+func serfEventEntrySize(target string, maxBlk uint32) int {
+	// Bitset binary encoding is an 8-byte length followed by 64-bit words.
+	return utils.JSONStringSize(target) + len(`:{"Blocks":""}`) +
+		base64.URLEncoding.EncodedLen(8+8*(int(maxBlk/64)+1))
+}
 
+func (r *peerCache) broadCast(typ string, info *metaInfo) {
 	if r.serf == nil {
 		logger.Warnf("Serf cluster not initialized, skip broadcast %s - %v", typ, info)
 		return
 	}
-	logger.Debugf("Broadcast %s - %v to cluster, payload size %d", typ, info, len(payload))
-	if err := r.serf.BroadCast(typ, payload); err != nil {
-		logger.Warnf("Failed to send serf user event %s:%v: %s", typ, info, err)
+	switch typ {
+	case announceEvent, revokeEvent:
+		// announceBC/revokeBC split oversized block metadata into size-limited Serf events.
+		bc := r.announceBC
+		if typ == revokeEvent {
+			bc = r.revokeBC
+		}
+		entries := make([]targetBlocks, 0, len(info.Targets))
+		for target, tm := range info.Targets {
+			entries = append(entries, targetBlocks{target: target, blocks: tm.Blocks})
+		}
+		if err := bc.Broadcast(*info, entries...); err != nil {
+			logger.Warnf("Failed to broadcast %s, meta info %v: %s", typ, *info, err)
+		}
+	case dataEvent:
+		// Data-ready events have a small fixed header, so they do not need a splitting
+		// broadcaster.
+		payload, err := json.Marshal(info)
+		if err != nil {
+			logger.Warnf("Failed to marshal meta info %s:%v: %s", typ, info, err)
+			return
+		}
+		logger.Debugf("Broadcast %s - %v to cluster, payload size %d",
+			typ, info, len(payload))
+		if err := r.serf.BroadCast(typ, payload); err != nil {
+			logger.Warnf("Failed to send serf user event %s:%v: %s", typ, info, err)
+		}
+	default:
+		logger.Warnf("Unknown serf user event type %q", typ)
+	}
+}
+
+func (r *peerCache) newBroadcaster(name string) *broadCaster {
+	return ss.NewBroadcaster(r.serf, name, ss.BroadcastOptions[metaInfo, targetBlocks]{
+		EntrySize: func(entry targetBlocks) int {
+			if entry.blocks == nil || entry.blocks.Len() == 0 {
+				return serfEventEntrySize(entry.target, 0)
+			}
+			return serfEventEntrySize(entry.target, uint32(entry.blocks.Len()-1))
+		},
+		Build: func(info metaInfo, entries []targetBlocks) ([]byte, error) {
+			info.Targets = make(map[string]*targetMeta, len(entries))
+			for _, entry := range entries {
+				info.Targets[entry.target] = &targetMeta{Blocks: entry.blocks}
+			}
+			return json.Marshal(&info)
+		},
+	})
+}
+
+func (r *peerCache) waitSerfReady() bool {
+	if r.serfUser == nil || r.serfUser.ReadyCh == nil {
+		return true
+	}
+	select {
+	case <-r.stopCh:
+		return false
+	case <-r.serfUser.ReadyCh:
+		return true
 	}
 }
 

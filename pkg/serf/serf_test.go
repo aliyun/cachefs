@@ -20,12 +20,14 @@ import (
 	"errors"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aliyun/cachefs/pkg/consistent"
 	"github.com/eryugey/serf/serf"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -282,6 +284,60 @@ func TestNewSerfService(t *testing.T) {
 	assert.Equal(t, true, ok, "cast to *serfService with reg")
 }
 
+func TestIsStopped(t *testing.T) {
+	closed := make(chan struct{})
+	close(closed)
+	tests := []struct {
+		name   string
+		stopCh chan struct{}
+		want   bool
+	}{
+		{"nil channel", nil, true},
+		{"open channel", make(chan struct{}), false},
+		{"closed channel", closed, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &serfService{stopCh: tt.stopCh}
+			assert.Equal(t, tt.want, svc.isStopped())
+		})
+	}
+}
+
+func TestSplitAndDropMetrics(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	svc := NewSerfService(newTestSerfConfig(), reg).(*serfService)
+	bc := NewBroadcaster(svc, "event", BroadcastOptions[string, string]{Build: buildTestEvent})
+	defer bc.Close()
+
+	// The service is not started, so sends fail without affecting split accounting.
+	assert.Error(t, bc.Broadcast("small", "a"))
+	assert.Zero(t, testutil.ToFloat64(svc.splitsTotal))
+	assert.Zero(t, testutil.ToFloat64(svc.splits.WithLabelValues("event")))
+	assert.Zero(t, testutil.ToFloat64(svc.dropsTotal))
+
+	// A single oversized entry is dropped, not counted as a split.
+	assert.Error(t, bc.Broadcast("oversized", strings.Repeat("x", UserEventSizeLimit)))
+	assert.Zero(t, testutil.ToFloat64(svc.splitsTotal))
+	assert.Equal(t, 1.0, testutil.ToFloat64(svc.dropsTotal))
+
+	x, y, z := strings.Repeat("a", 600), strings.Repeat("b", 600), strings.Repeat("c", 600)
+	assert.Error(t, bc.Broadcast("split", x, y, z))
+	assert.Equal(t, 1.0, testutil.ToFloat64(svc.splitsTotal))
+	assert.Equal(t, 1.0, testutil.ToFloat64(svc.splits.WithLabelValues("event")))
+	assert.Equal(t, 1.0, testutil.ToFloat64(svc.dropsTotal))
+
+	mfs, err := reg.Gather()
+	assert.NoError(t, err)
+	names := make(map[string]bool)
+	for _, mf := range mfs {
+		names[mf.GetName()] = true
+	}
+	assert.Contains(t, names, "serf_broadcast_splits_total")
+	assert.Contains(t, names, "serf_broadcast_splits")
+	assert.Contains(t, names, "serf_broadcast_drops_total")
+}
+
 func TestSerfServiceStartStop(t *testing.T) {
 	cfg := newTestSerfConfig()
 	ss := NewSerfService(cfg, nil)
@@ -404,6 +460,10 @@ func TestRegisterUser(t *testing.T) {
 	// Broadcast a message
 	err = ss.BroadCast("event2", []byte("event2 payload"))
 	assert.NoError(t, err, "broadcast after start")
+
+	payload := make([]byte, userEventBudget("event2")+1)
+	assert.ErrorIs(t, ss.BroadCast("event2", payload), ErrBroadcastFailed)
+	assert.NoError(t, ss.BroadCast("event2", payload[:len(payload)-1]))
 
 	// Broadcast non-registered event
 	err = ss.BroadCast("event3", []byte("event3 payload"))

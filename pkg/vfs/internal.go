@@ -162,7 +162,7 @@ func writeProgress(count, bytes *uint64, out io.Writer, done chan struct{}) {
 }
 
 func (c *Cachefs) handleCmdPreload(ctx meta.Context, r *utils.Buffer, out io.Writer) {
-	paths := strings.Split(string(r.Get(int(r.Get32()))), "\n")
+	rawPaths := string(r.Get(int(r.Get32())))
 	background := r.Get8()
 	broadcast := r.Get8()
 	loadAll := r.Get8()
@@ -170,66 +170,69 @@ func (c *Cachefs) handleCmdPreload(ctx meta.Context, r *utils.Buffer, out io.Wri
 	cancel := r.Get8()
 
 	// consume paddings
-	_ = r.Get32()
+	_ = r.Get(3)
 
-	// Broadcast to cluster first if requested
+	// Cancel requests carry no paths; split the path payload only for preload requests.
+	var paths []string
+	if cancel != 1 {
+		paths = strings.Split(rawPaths, "\n")
+	}
+
+	// Broadcast to cluster if requested
+	var broadcastErr syscall.Errno
 	if broadcast == 1 {
 		if c.serf == nil {
 			logger.Warnf("Broadcast preload requested but serf service not available")
-			_, _ = out.Write([]byte{byte(syscall.EAGAIN & 0xff)})
-			return
-		}
-		info := &serfInfo{
-			SrcAddr: c.serf.LocalAddr(),
-			Paths:   paths,
-			LoadAll: loadAll == 1,
-			Force:   force == 1,
-			Cancel:  cancel == 1,
-		}
-		err := c.broadCast(preloadEvent, info)
-		if err != nil {
-			logger.Warnf("Broadcast preload failed: %s", err)
-			_, _ = out.Write([]byte{byte(syscall.EIO & 0xff)})
-			return
-		}
-		if cancel == 1 {
-			logger.Info("Successfully broadcast preload cancellation request to cluster")
+			broadcastErr = syscall.EAGAIN
 		} else {
-			logger.Infof("Successfully broadcast preload request to cluster, paths: %v", paths)
+			info := &serfInfo{
+				SrcAddr: c.serf.LocalAddr(),
+				Paths:   paths,
+				LoadAll: loadAll == 1,
+				Force:   force == 1,
+				Cancel:  cancel == 1,
+			}
+			if err := c.broadCast(preloadEvent, info); err != nil {
+				logger.Warnf("Broadcast preload failed: %s", err)
+				broadcastErr = syscall.EIO
+			} else if cancel == 1 {
+				logger.Info("Successfully broadcast preload cancellation request to cluster")
+			} else {
+				logger.Infof("Successfully broadcast preload request to cluster, paths: %v", paths)
+			}
 		}
 	}
 
-	// Always perform local preload
+	// Always perform the local preload, even if broadcasting fails
 	req := &loadReq{
 		paths:   paths,
 		loadAll: loadAll == 1,
 		force:   force == 1,
 		cancel:  cancel == 1,
 	}
-	if background == 0 {
-		var count, bytes uint64
-		done := make(chan struct{})
-		req.ctx = ctx
-		req.count = &count
-		req.bytes = &bytes
-		req.done = done
-		err := c.loadCache(req)
-		if err != 0 {
-			logger.Warnf("Preload command failed: %s", err)
-			_, _ = out.Write([]byte{byte(err & 0xff)})
-			return
-		}
-		writeProgress(&count, &bytes, out, done)
-	} else {
-		req.ctx = meta.NewContext(ctx.Pid(), ctx.Uid(), ctx.Gids())
-		err := c.loadCache(req)
-		if err != 0 {
-			logger.Warnf("Background preload command failed: %s", err)
-			_, _ = out.Write([]byte{byte(err & 0xff)})
-			return
+	if !req.cancel {
+		if background == 0 {
+			req.ctx = ctx
+			req.count, req.bytes = new(uint64), new(uint64)
+			req.done = make(chan struct{})
+		} else {
+			req.ctx = meta.NewContext(ctx.Pid(), ctx.Uid(), ctx.Gids())
 		}
 	}
-	_, _ = out.Write([]byte{0})
+	localErr := c.loadCache(req)
+	if localErr != 0 {
+		if background == 0 {
+			logger.Warnf("Preload command failed: %s", localErr)
+		} else {
+			logger.Warnf("Background preload command failed: %s", localErr)
+		}
+		_, _ = out.Write([]byte{byte(localErr & 0xff)})
+		return
+	}
+	if req.done != nil {
+		writeProgress(req.count, req.bytes, out, req.done)
+	}
+	_, _ = out.Write([]byte{byte(broadcastErr & 0xff)})
 }
 
 func (c *Cachefs) handleCmdClear(ctx meta.Context, r *utils.Buffer, out io.Writer) {

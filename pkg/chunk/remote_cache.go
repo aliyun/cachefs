@@ -128,9 +128,14 @@ type remoteCacheConfig struct {
 	cacherootXprt   string
 }
 
+type targetBlocks struct {
+	target string
+	blocks *bitset.BitSet
+}
+
 type pendingTargetMeta struct {
-	// bitset of blocks
-	target *targetMeta
+	// set of block numbers waiting to be broadcast
+	blocks map[uint32]struct{}
 	// creation time
 	ctime time.Time
 }
@@ -145,11 +150,21 @@ type peerCache struct {
 	serf     ss.SerfService
 	rpc      rpcsvc.RpcService
 
+	// P2P tracker info broadcast related fields.
+	// announceCh/revokeCh carry batches of pending blocks to workers that update
+	// local indexes and broadcast through announceBC/revokeBC.
 	announceCh    chan *metaInfo
 	revokeCh      chan *metaInfo
 	stopCh        chan struct{}
-	announceReady chan struct{}
+	stopOnce      sync.Once
+	announceBC    *broadCaster
+	revokeBC      *broadCaster
+	announceReady chan struct{} // closed when the announce worker is ready.
 
+	// pendingAnnounce/pendingRevoke collect and deduplicate block changes by target,
+	// reducing the number of Serf events needed to broadcast.
+	// announceMu/revokeMu protect the maps. Two background goroutines periodically
+	// flush eligible targets to announceCh/revokeCh.
 	announceMu      sync.Mutex
 	revokeMu        sync.Mutex
 	pendingAnnounce map[string]*pendingTargetMeta
@@ -228,19 +243,16 @@ func newRemoteCache(cfg *remoteCacheConfig, store *store, reg prometheus.Registe
 	var err error
 
 	// announceCh is a channel that process announce event, with at least 1024 size
-	announceChSize := ss.EventQueueDepth / ss.EventWorkerCount
-	if announceChSize < 1024 {
-		announceChSize = 1024
-	}
+	announceChSize := max(ss.EventQueueDepth/ss.EventWorkerCount, 1024)
 	cache := &peerCache{
 		config:          cfg,
 		store:           store,
 		rpc:             store.rpc,
 		serf:            store.serf,
 		stopCh:          make(chan struct{}),
-		announceReady:   make(chan struct{}),
 		announceCh:      make(chan *metaInfo, announceChSize),
 		revokeCh:        make(chan *metaInfo, 1024),
+		announceReady:   make(chan struct{}),
 		metaMap:         make(map[string]map[uint32]map[string]struct{}),
 		peerMap:         make(map[string]map[string]*bitset.BitSet),
 		seeders:         make(map[string]struct{}),
@@ -253,6 +265,8 @@ func newRemoteCache(cfg *remoteCacheConfig, store *store, reg prometheus.Registe
 		exchangeCh:      make(chan string, exchangeTrackerChSize),
 		exchangeDoneCh:  make(chan struct{}),
 	}
+	cache.announceBC = cache.newBroadcaster(announceEvent)
+	cache.revokeBC = cache.newBroadcaster(revokeEvent)
 	initPackageMetrics(reg)
 
 	// Start transport server first, then register serf service, so we could serve
@@ -315,6 +329,37 @@ func newRemoteCache(cfg *remoteCacheConfig, store *store, reg prometheus.Registe
 	return cache
 }
 
+func takePendingEvents(mu *sync.Mutex, pending map[string]*pendingTargetMeta) map[string]*targetMeta {
+	mu.Lock()
+	defer mu.Unlock()
+	var targets map[string]*targetMeta
+	now := time.Now()
+	for target, ptm := range pending {
+		// broadcast if older than 2 x GossipInterval or has more 10 blocks
+		if ptm.ctime.Add(2*ss.GossipInterval).Before(now) || len(ptm.blocks) >= 10 {
+			if targets == nil {
+				targets = make(map[string]*targetMeta)
+			}
+			var maxBlk uint32
+			for blk := range ptm.blocks {
+				maxBlk = max(maxBlk, blk)
+			}
+			blocks := bitset.New(uint(maxBlk) + 1)
+			for blk := range ptm.blocks {
+				blocks.Set(uint(blk))
+			}
+			targets[target] = &targetMeta{Blocks: blocks}
+			delete(pending, target)
+
+			// broadcast 10 files at most
+			if len(targets) == 10 {
+				break
+			}
+		}
+	}
+	return targets
+}
+
 func (r *peerCache) scanPendingEvents() {
 	// wait serveAnnounce to be running for 1s
 	t := time.NewTimer(time.Second)
@@ -324,32 +369,27 @@ func (r *peerCache) scanPendingEvents() {
 	case <-r.announceReady:
 	}
 
-	scanFunc := func(ch chan *metaInfo, mu *sync.Mutex, pending map[string]*pendingTargetMeta) {
+	scanFunc := func(ch chan<- *metaInfo, mu *sync.Mutex,
+		pending map[string]*pendingTargetMeta) {
 		for {
-			minfo := &metaInfo{
-				SrcAddr:   r.config.localAddr,
-				BlockSize: r.config.blockSize,
+			select {
+			case <-r.stopCh:
+				return
+			default:
 			}
-			minfo.Targets = make(map[string]*targetMeta)
-			mu.Lock()
-			for target, ptm := range pending {
-				count := ptm.target.Blocks.Count()
-				// broadcast if older than 2 x GossipInterval or has more
-				// 10 blocks
-				if ptm.ctime.Add(2*ss.GossipInterval).Before(time.Now()) ||
-					count >= 10 {
-					delete(pending, target)
-					minfo.Targets[target] = ptm.target
-				}
 
-				// broadcast 10 files at most
-				if len(minfo.Targets) == 10 {
-					break
+			targets := takePendingEvents(mu, pending)
+			if len(targets) > 0 {
+				info := &metaInfo{
+					SrcAddr:   r.config.localAddr,
+					BlockSize: r.config.blockSize,
+					Targets:   targets,
 				}
-			}
-			mu.Unlock()
-			if len(minfo.Targets) > 0 {
-				ch <- minfo
+				select {
+				case ch <- info:
+				case <-r.stopCh:
+					return
+				}
 			}
 			time.Sleep(ss.GossipInterval)
 		}
@@ -361,28 +401,35 @@ func (r *peerCache) scanPendingEvents() {
 	go scanFunc(r.revokeCh, &r.revokeMu, r.pendingRevoke)
 }
 
-func addPendingEvents(mu *sync.Mutex, pending map[string]*pendingTargetMeta, target string, nrblk uint32) {
+func addPendingEvents(mu *sync.Mutex, pending map[string]*pendingTargetMeta,
+	stopCh <-chan struct{}, target string, nrblk uint32) {
+	select {
+	case <-stopCh:
+		return
+	default:
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
 	ptm, ok := pending[target]
 	if !ok {
 		ptm = &pendingTargetMeta{
-			target: &targetMeta{Blocks: bitset.New(uint(nrblk))},
+			blocks: make(map[uint32]struct{}),
 			ctime:  time.Now(),
 		}
 		pending[target] = ptm
 	}
-	ptm.target.Blocks.Set(uint(nrblk))
+	ptm.blocks[nrblk] = struct{}{}
 }
 
 // announce `target` block `nrblk` to peers
 func (r *peerCache) announce(target string, nrblk uint32) {
-	addPendingEvents(&r.announceMu, r.pendingAnnounce, target, nrblk)
+	addPendingEvents(&r.announceMu, r.pendingAnnounce, r.stopCh, target, nrblk)
 }
 
 // revoke `target` block `nrblk` to peers
 func (r *peerCache) revoke(target string, nrblk uint32) {
-	addPendingEvents(&r.revokeMu, r.pendingRevoke, target, nrblk)
+	addPendingEvents(&r.revokeMu, r.pendingRevoke, r.stopCh, target, nrblk)
 }
 
 // add given peer addr to black list
@@ -912,8 +959,8 @@ func (r *peerCache) reconcilePeer(info *metaInfo) (int, int) {
 
 func (r *peerCache) serveAnnounce() {
 	// Wait for serf service to be started
-	if r.serfUser != nil {
-		r.serfUser.WaitReady()
+	if !r.waitSerfReady() {
+		return
 	}
 
 	// Notify announce channel is ready
@@ -972,18 +1019,25 @@ func (r *peerCache) setDataReady() {
 }
 
 func (r *peerCache) stop() {
-	logger.Info("Stop cachefs remote cache")
+	r.stopOnce.Do(func() {
+		logger.Info("Stop cachefs remote cache")
 
-	if r.transport != nil {
-		r.transport.stop()
-	}
-	if r.cacheroot != nil {
-		r.cacheroot.stop()
-	}
-	if r.stopCh != nil {
-		close(r.stopCh)
-		r.stopCh = nil
-	}
+		if r.transport != nil {
+			r.transport.stop()
+		}
+		if r.cacheroot != nil {
+			r.cacheroot.stop()
+		}
+		if r.stopCh != nil {
+			close(r.stopCh)
+		}
+		if r.announceBC != nil {
+			r.announceBC.Close()
+		}
+		if r.revokeBC != nil {
+			r.revokeBC.Close()
+		}
+	})
 }
 
 func (r *peerCache) addSeeders(addrs []string) {

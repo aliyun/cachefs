@@ -23,6 +23,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/aliyun/cachefs/pkg/chunk"
 	"github.com/aliyun/cachefs/pkg/meta"
@@ -32,6 +33,7 @@ import (
 	"github.com/aliyun/cachefs/pkg/utils"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // mockMeta is a minimal MetaData implementation used by preload tests.
@@ -240,6 +242,85 @@ func TestLoadLoopStopWalkPerRound(t *testing.T) {
 
 	// Pinned round, then remaining round, each with a stop signal of its own.
 	assert.Equal(t, []bool{true, true}, armed)
+}
+
+func TestRemotePreloadQueue(t *testing.T) {
+	for _, cancelPending := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%t", cancelPending), func(t *testing.T) {
+			mock := &counterMock{}
+			state := &preloadState{
+				stopCh:   make(chan struct{}),
+				loadCh:   make(chan *loadReq),
+				remoteCh: make(chan *loadReq, remotePreloadLimit),
+				cache:    mock,
+			}
+			c := &Cachefs{
+				Conf:         &Config{Store: &chunk.StoreConfig{}},
+				cache:        mock,
+				counterReg:   metric.NewCounterRegistry(),
+				preloadState: state,
+			}
+			started := make(chan string, 1)
+			release := make(chan struct{}, 1)
+			exited := make(chan struct{})
+			go func() {
+				defer close(exited)
+				c.loadLoop(func(paths []string) {
+					select {
+					case started <- paths[0]:
+					case <-state.stopCh:
+						return
+					}
+					if paths[0] == "/active" {
+						select {
+						case <-release:
+						case <-state.stopCh:
+						}
+					}
+				})
+			}()
+			defer func() {
+				state.stop()
+				<-exited
+			}()
+			enqueue := func(path string) syscall.Errno {
+				return c.submitLoad(&loadReq{paths: []string{path}, loadAll: true}, true)
+			}
+			checkStarted := func(path string) {
+				t.Helper()
+				select {
+				case got := <-started:
+					require.Equal(t, path, got)
+				case <-time.After(5 * time.Second):
+					t.Errorf("preload did not start for %q", path)
+					return
+				}
+			}
+
+			require.Zero(t, enqueue("/active"))
+			checkStarted("/active")
+			assert.Equal(t, syscall.EINPROGRESS, c.loadCache(&loadReq{paths: []string{"/local"}}))
+			require.Zero(t, enqueue("/fragment-1"))
+			require.Zero(t, enqueue("/fragment-2"))
+			if cancelPending {
+				for i := 2; i < remotePreloadLimit; i++ {
+					require.Zero(t, enqueue("/extra"))
+				}
+				assert.Equal(t, syscall.EINPROGRESS, enqueue("/overflow"))
+				require.Zero(t, c.submitLoad(&loadReq{cancel: true}, true))
+				assert.True(t, state.cancel.Load())
+			}
+			require.Zero(t, enqueue("/new"))
+			release <- struct{}{}
+			if !cancelPending {
+				checkStarted("/fragment-1")
+				checkStarted("/fragment-2")
+			}
+			checkStarted("/new")
+			state.stop()
+			assert.Equal(t, syscall.ENODEV, enqueue("/stopped"))
+		})
+	}
 }
 
 func TestPreloadReq(t *testing.T) {

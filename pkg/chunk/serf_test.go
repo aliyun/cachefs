@@ -19,6 +19,7 @@ package chunk
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	ss "github.com/aliyun/cachefs/pkg/serf"
 	"github.com/eryugey/serf/serf"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/willf/bitset"
 )
 
@@ -53,10 +55,14 @@ func TestIsValidUserEvent(t *testing.T) {
 type MockSerfService struct {
 	members map[string]bool
 	// hashHitFn, when set, decides HashHit per key; nil keeps the default (true).
-	hashHitFn func(key string) bool
+	hashHitFn   func(key string) bool
+	broadcastFn func(name string, payload []byte) error
 }
 
 func (m *MockSerfService) BroadCast(name string, payload []byte) error {
+	if m.broadcastFn != nil {
+		return m.broadcastFn(name, payload)
+	}
 	return nil
 }
 
@@ -110,6 +116,121 @@ func (m *MockSerfService) Start() error {
 }
 
 func (m *MockSerfService) Stop() {
+}
+
+func TestBroadCast(t *testing.T) {
+	t.Run("nil serf", func(t *testing.T) {
+		r := &peerCache{}
+		for _, typ := range []string{announceEvent, revokeEvent, dataEvent} {
+			r.broadCast(typ, &metaInfo{})
+		}
+	})
+
+	t.Run("split", func(t *testing.T) {
+		const count = 6
+		payloads := make(chan []byte, count)
+		service := &MockSerfService{broadcastFn: func(_ string, payload []byte) error {
+			payloads <- payload
+			return nil
+		}}
+		r := &peerCache{
+			config: &remoteCacheConfig{localAddr: "local:9000", blockSize: 4096},
+			serf:   service,
+		}
+		bc := r.newBroadcaster(announceEvent)
+		t.Cleanup(bc.Close)
+
+		want := make(map[string]bool, count)
+		entries := make([]targetBlocks, 0, count+1)
+		for i := range count {
+			target := fmt.Sprintf("file%d", i)
+			want[target] = true
+			entries = append(entries, targetBlocks{target: target, blocks: bitsetOf(0, 3072)})
+		}
+		entries = append(entries, targetBlocks{target: "oversized", blocks: bitsetOf(8192)})
+		info := metaInfo{SrcAddr: r.config.localAddr, BlockSize: r.config.blockSize}
+		require.ErrorIs(t, bc.Broadcast(info, entries...), ss.ErrBroadcastPartial)
+
+		var batches int
+		for len(want) > 0 {
+			select {
+			case payload := <-payloads:
+				batches++
+				assert.LessOrEqual(t, ss.UserEventSize(announceEvent, payload), ss.UserEventSizeLimit)
+				var info metaInfo
+				require.NoError(t, json.Unmarshal(payload, &info))
+				for target, tm := range info.Targets {
+					assert.True(t, want[target], "unexpected or repeated target %q", target)
+					assert.True(t, bitsetOf(0, 3072).Equal(tm.Blocks))
+					delete(want, target)
+				}
+			case <-time.After(2 * time.Second):
+				t.Errorf("missing targets %v", want)
+				return
+			}
+		}
+		assert.Greater(t, batches, 1)
+	})
+
+	// A broadcast failure does not prevent the corresponding local index update.
+	t.Run("failure", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			blk  uint32
+		}{
+			{"send failure", 3},
+			{"oversized group", 10000},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := &peerCache{
+					config: &remoteCacheConfig{localAddr: "local", blockSize: 4096},
+					serf: &MockSerfService{
+						broadcastFn: func(string, []byte) error { return errors.New("broadcast rejected") },
+					},
+					stopCh:          make(chan struct{}),
+					announceCh:      make(chan *metaInfo, 1),
+					announceReady:   make(chan struct{}),
+					pendingAnnounce: make(map[string]*pendingTargetMeta),
+					metaMap:         make(map[string]map[uint32]map[string]struct{}),
+					peerMap:         make(map[string]map[string]*bitset.BitSet),
+				}
+				r.announceBC = r.newBroadcaster(announceEvent)
+				t.Cleanup(r.stop)
+				go r.serveAnnounce()
+				r.scanPendingEvents()
+				r.announce("file", tc.blk)
+
+				require.Eventually(t, func() bool {
+					candidates := r.findCandidates("file", tc.blk, 0, false)
+					return len(candidates) == 1 && candidates[0] == "local"
+				}, 2*time.Second, 10*time.Millisecond)
+			})
+		}
+	})
+}
+
+func TestWaitSerfReady(t *testing.T) {
+	t.Run("nil user", func(t *testing.T) {
+		assert.True(t, (&peerCache{}).waitSerfReady())
+	})
+	t.Run("ready", func(t *testing.T) {
+		ready := make(chan struct{})
+		close(ready)
+		r := &peerCache{
+			stopCh:   make(chan struct{}),
+			serfUser: &ss.SerfUser{ReadyCh: ready},
+		}
+		assert.True(t, r.waitSerfReady())
+	})
+	t.Run("stop", func(t *testing.T) {
+		stop := make(chan struct{})
+		close(stop)
+		r := &peerCache{
+			stopCh:   stop,
+			serfUser: &ss.SerfUser{ReadyCh: make(chan struct{})},
+		}
+		assert.False(t, r.waitSerfReady())
+	})
 }
 
 func TestHandleSerfUserEvent(t *testing.T) {
@@ -242,6 +363,24 @@ func TestHandleSerfUserEvent(t *testing.T) {
 	// Test stop signal
 	close(cache.stopCh)
 	time.Sleep(10 * time.Millisecond)
+}
+
+func TestSerfEventEntrySize(t *testing.T) {
+	template := metaInfo{SrcAddr: "[::1]:9000", BlockSize: 4096, Targets: map[string]*targetMeta{}}
+	base, err := json.Marshal(&template)
+	require.NoError(t, err)
+	for _, target := range []string{"simple", "quotes\"\\\t\n\r\f\b\x01", "<html>&\u2028\u2029", "中\ufffd\xff"} {
+		for _, blk := range []uint32{0, 63, 64, 191, 192, 4096} {
+			blocks := bitset.New(uint(blk) + 1)
+			blocks.Set(0)
+			blocks.Set(uint(blk))
+			info := template
+			info.Targets = map[string]*targetMeta{target: {Blocks: blocks}}
+			payload, err := json.Marshal(&info)
+			require.NoError(t, err)
+			assert.Equal(t, len(payload)-len(base), serfEventEntrySize(target, blk), "%q block %d", target, blk)
+		}
+	}
 }
 
 func TestHandleSerfMemberJoinEvent(t *testing.T) {

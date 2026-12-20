@@ -18,8 +18,12 @@ package vfs
 
 import (
 	"encoding/json"
+	"fmt"
 	"syscall"
 	"time"
+
+	ss "github.com/aliyun/cachefs/pkg/serf"
+	"github.com/aliyun/cachefs/pkg/utils"
 )
 
 const (
@@ -62,18 +66,47 @@ func (c *Cachefs) broadCast(typ string, info *serfInfo) error {
 	}
 
 	info.BTime = time.Now().UTC()
-	payload, err := json.Marshal(info)
-	if err != nil {
-		logger.Warnf("Failed to marshal serf info %s:%v: %s", typ, info, err)
+	switch typ {
+	case clearEvent, preloadEvent:
+		// clearEvent and preloadEvent requests may be too large for one Serf event,
+		// so they are split by Broadcaster. They are infrequent, so a new Broadcaster
+		// is created for each request to keep path handling request-local.
+		template, paths := *info, info.Paths
+		template.Paths = nil
+		b := ss.NewBroadcaster(c.serf, typ, ss.BroadcastOptions[serfInfo, string]{
+			EntrySize: utils.JSONStringSize,
+			Build: func(info serfInfo, entries []string) ([]byte, error) {
+				info.Paths = entries
+				if len(paths) == 0 {
+					info.Paths = paths // Preserve null vs. [] for empty requests.
+				}
+				return json.Marshal(&info)
+			},
+		})
+		defer b.Close()
+		err := b.Broadcast(template, paths...)
+		if err != nil {
+			logger.Warnf("Failed to send serf user event %s: %s", typ, err)
+		}
 		return err
-	}
+	case setCacheEvent:
+		// Set-cache events have a small fixed payload and do not need splitting.
+		payload, err := json.Marshal(info)
+		if err != nil {
+			logger.Warnf("Failed to marshal serf info %s:%v: %s", typ, info, err)
+			return err
+		}
 
-	logger.Debugf("Broadcast %s - %v to cluster, payload size %d", typ, info, len(payload))
-	if err := c.serf.BroadCast(typ, payload); err != nil {
-		logger.Warnf("Failed to send serf user event %s:%v: %s", typ, info, err)
-		return err
+		logger.Debugf("Broadcast %s - %v to cluster, payload size %d", typ, info, len(payload))
+		if err := c.serf.BroadCast(typ, payload); err != nil {
+			logger.Warnf("Failed to send serf user event %s:%v: %s", typ, info, err)
+			return err
+		}
+		return nil
+	default:
+		logger.Warnf("Unknown serf user event type %q", typ)
+		return fmt.Errorf("unknown serf user event type %q", typ)
 	}
-	return nil
 }
 
 func (c *Cachefs) handleSerfUserEvent() {
@@ -128,8 +161,7 @@ func (c *Cachefs) handleSerfUserEvent() {
 					force:   info.Force,
 					cancel:  info.Cancel,
 				}
-				err := c.loadCache(req)
-				if err != 0 {
+				if err := c.submitLoad(req, true); err != 0 {
 					if err == syscall.EINPROGRESS {
 						logger.Infof("Handle broadcast preload request failed: %s", err)
 					} else {
