@@ -461,7 +461,7 @@ func TestRegisterUser(t *testing.T) {
 	err = ss.BroadCast("event2", []byte("event2 payload"))
 	assert.NoError(t, err, "broadcast after start")
 
-	payload := make([]byte, userEventBudget("event2")+1)
+	payload := make([]byte, UserEventBudget("event2")+1)
 	assert.ErrorIs(t, ss.BroadCast("event2", payload), ErrBroadcastFailed)
 	assert.NoError(t, ss.BroadCast("event2", payload[:len(payload)-1]))
 

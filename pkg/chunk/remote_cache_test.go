@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -75,31 +76,72 @@ func TestRevoke(t *testing.T) {
 	}
 }
 
-// Pending events deduplicate blocks and flush by block count, age, or target count.
+// Pending events deduplicate blocks and pack by size: full batches flush
+// immediately, young tails wait for the age timeout, oversized entries flush alone.
 func TestPendingEvents(t *testing.T) {
 	pending := make(map[string]*pendingTargetMeta)
 	var mu sync.Mutex
-	for i := uint32(0); i < 9; i++ {
+	take := func() []*metaInfo {
+		return takePendingEvents(announceEvent, "local:9000", 4096, &mu, pending)
+	}
+
+	// A young incomplete batch stays pending even with many blocks.
+	for i := uint32(0); i < 10; i++ {
 		addPendingEvents(&mu, pending, nil, "file", i)
 	}
-	addPendingEvents(&mu, pending, nil, "file", 8)
-	require.Len(t, pending["file"].blocks, 9)
-	assert.Empty(t, takePendingEvents(&mu, pending), "fewer than 10 fresh blocks remain pending")
+	assert.Empty(t, take(), "a young tail keeps aggregating")
+	assert.Len(t, pending, 1)
 
-	addPendingEvents(&mu, pending, nil, "file", 9)
-	batch := takePendingEvents(&mu, pending)
-	require.Len(t, batch, 1)
-	assert.True(t, bitsetOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9).Equal(batch["file"].Blocks))
+	// An aged target flushes without a full batch.
+	pending["file"].ctime = time.Now().Add(-2 * ss.GossipInterval)
+	batches := take()
+	if !assert.Len(t, batches, 1) {
+		return
+	}
+	assert.True(t, bitsetOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9).Equal(batches[0].Targets["file"].Blocks))
 	assert.Empty(t, pending)
 
-	for i := 0; i < 11; i++ {
-		target := fmt.Sprintf("old-%d", i)
-		addPendingEvents(&mu, pending, nil, target, 1)
-		pending[target].ctime = time.Now().Add(-2 * ss.GossipInterval)
+	// Full batches flush immediately even when young; the tail is retained.
+	for i := 0; i < 40; i++ {
+		addPendingEvents(&mu, pending, nil, fmt.Sprintf("/%02d-%s", i, strings.Repeat("t", 60)), 1)
 	}
-	assert.Len(t, takePendingEvents(&mu, pending), 10, "a batch contains at most 10 targets")
-	assert.Len(t, pending, 1)
-	assert.Len(t, takePendingEvents(&mu, pending), 1, "old targets flush without 10 blocks")
+	batches = take()
+	if !assert.Greater(t, len(batches), 1, "full batches do not wait for the age timeout") {
+		return
+	}
+	sent := 0
+	for _, batch := range batches {
+		sent += len(batch.Targets)
+	}
+	assert.Less(t, sent, 40)
+	assert.Equal(t, 40-sent, len(pending), "only the young tail remains")
+
+	// The retained tail flushes once aged.
+	for _, ptm := range pending {
+		ptm.ctime = time.Now().Add(-2 * ss.GossipInterval)
+	}
+	batches = take()
+	if !assert.Len(t, batches, 1) {
+		return
+	}
+	sent += len(batches[0].Targets)
+	assert.Equal(t, 40, sent)
+	assert.Empty(t, pending)
+
+	// An oversized entry flushes alone without blocking normal targets.
+	oversized := strings.Repeat("x", ss.UserEventSizeLimit)
+	addPendingEvents(&mu, pending, nil, oversized, 1)
+	addPendingEvents(&mu, pending, nil, "/normal", 1)
+	pending["/normal"].ctime = time.Now().Add(-2 * ss.GossipInterval)
+	batches = take()
+	if !assert.Len(t, batches, 2) {
+		return
+	}
+	assert.Len(t, batches[0].Targets, 1)
+	assert.Contains(t, batches[0].Targets, "/normal")
+	assert.Len(t, batches[1].Targets, 1)
+	assert.Contains(t, batches[1].Targets, oversized)
+	assert.Empty(t, pending)
 }
 
 // A full channel blocks batches without dropping them; stop interrupts the wait.
@@ -114,7 +156,7 @@ func TestScanPendingEvents(t *testing.T) {
 		pendingRevoke:   make(map[string]*pendingTargetMeta),
 	}
 	close(r.announceReady)
-	for i := 0; i < 11; i++ {
+	for i := 0; i < 80; i++ {
 		target := fmt.Sprintf("old-%d", i)
 		addPendingEvents(&r.announceMu, r.pendingAnnounce, r.stopCh, target, 1)
 		r.pendingAnnounce[target].ctime = time.Now().Add(-2 * ss.GossipInterval)
@@ -125,7 +167,7 @@ func TestScanPendingEvents(t *testing.T) {
 		r.announceMu.Lock()
 		defer r.announceMu.Unlock()
 		return len(r.pendingAnnounce) == 0
-	}, 2*time.Second, 10*time.Millisecond, "the second batch is waiting on the full channel")
+	}, 2*time.Second, 10*time.Millisecond, "all batches are taken from pending at once")
 	assert.Len(t, r.announceCh, 1, "a full channel must not drop batches")
 
 	stopped := make(chan struct{})
@@ -185,6 +227,9 @@ func TestServeAnnounce(t *testing.T) {
 	r.announce("file2", 0)
 	r.announceMu.Lock()
 	require.Len(t, r.pendingAnnounce["file1"].blocks, 2, "duplicate block numbers are coalesced")
+	for _, ptm := range r.pendingAnnounce {
+		ptm.ctime = time.Now().Add(-2 * ss.GossipInterval)
+	}
 	r.announceMu.Unlock()
 	assert.Empty(t, r.findCandidates("file1", 1, 0, false))
 	close(r.serfUser.ReadyCh)
@@ -244,6 +289,11 @@ func TestServeRevoke(t *testing.T) {
 	r.revoke("file1", 1)
 	r.revoke("file1", 65)
 	r.revoke("file2", 0)
+	r.revokeMu.Lock()
+	for _, ptm := range r.pendingRevoke {
+		ptm.ctime = time.Now().Add(-2 * ss.GossipInterval)
+	}
+	r.revokeMu.Unlock()
 	close(r.announceReady)
 	go r.serveRevoke()
 	r.scanPendingEvents()
@@ -729,17 +779,31 @@ func TestPendingTargetMeta(t *testing.T) {
 	assert.Contains(t, pending, "test_target")
 	assert.NotNil(t, pending["test_target"].blocks)
 	assert.Contains(t, pending["test_target"].blocks, uint32(5))
+	assert.Equal(t, uint32(5), pending["test_target"].maxBlk)
+	assert.Equal(t, serfEventEntrySize("test_target", 5), pending["test_target"].entrySize)
 
 	// Add another block to the same target
 	addPendingEvents(&mu, pending, nil, "test_target", 10)
 	assert.Contains(t, pending["test_target"].blocks, uint32(5))
 	assert.Contains(t, pending["test_target"].blocks, uint32(10))
+	assert.Equal(t, uint32(10), pending["test_target"].maxBlk, "a larger block updates maxBlk")
+	assert.Equal(t, serfEventEntrySize("test_target", 10), pending["test_target"].entrySize,
+		"a larger block refreshes entrySize")
+
+	// A smaller block changes neither cached field
+	addPendingEvents(&mu, pending, nil, "test_target", 7)
+	assert.Equal(t, uint32(10), pending["test_target"].maxBlk, "a smaller block keeps maxBlk")
+	assert.Equal(t, serfEventEntrySize("test_target", 10), pending["test_target"].entrySize,
+		"a smaller block keeps entrySize")
 
 	// Block 0 is a regular announce
 	addPendingEvents(&mu, pending, nil, "first_target", 0)
 	assert.Contains(t, pending, "first_target")
 	assert.NotNil(t, pending["first_target"].blocks)
 	assert.Contains(t, pending["first_target"].blocks, uint32(0))
+	assert.Equal(t, uint32(0), pending["first_target"].maxBlk)
+	assert.Equal(t, serfEventEntrySize("first_target", 0), pending["first_target"].entrySize,
+		"block 0 initializes the cached fields on creation")
 }
 
 func TestAddMetaInfo(t *testing.T) {

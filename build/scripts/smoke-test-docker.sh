@@ -1957,7 +1957,6 @@ integration_test()
 	run_test "IT14: broadcast long preload paths" 0 $here/cachefs preload -b "${split_paths[@]}"
 	check_stat_value "IT14: split total increased" "cachefs_serf_broadcast_splits_total" ">" 0 $mnt/.stats
 	check_stat_value "IT14: preload split count increased" "cachefs_serf_broadcast_splits_vfs-preload" ">" 0 $mnt/.stats
-	check_stat_value "IT14: announce split count increased" "cachefs_serf_broadcast_splits_store-announce" ">" 0 $mnt/.stats 2
 	check_stat_value "IT14: peer loaded split preload" "cachefs_source_reads" ">" 0 $peer_mnt/.stats 10
 	run_test "IT14: peer received split preload" 0 'grep "Received preload broadcast from" $peer_log'
 

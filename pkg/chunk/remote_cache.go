@@ -136,6 +136,12 @@ type targetBlocks struct {
 type pendingTargetMeta struct {
 	// set of block numbers waiting to be broadcast
 	blocks map[uint32]struct{}
+
+	// largest block number and its encoded entry size; blocks are only added
+	// while pending, so both are maintained incrementally in addPendingEvents
+	maxBlk    uint32
+	entrySize int
+
 	// creation time
 	ctime time.Time
 }
@@ -329,35 +335,83 @@ func newRemoteCache(cfg *remoteCacheConfig, store *store, reg prometheus.Registe
 	return cache
 }
 
-func takePendingEvents(mu *sync.Mutex, pending map[string]*pendingTargetMeta) map[string]*targetMeta {
-	mu.Lock()
-	defer mu.Unlock()
-	var targets map[string]*targetMeta
-	now := time.Now()
-	for target, ptm := range pending {
-		// broadcast if older than 2 x GossipInterval or has more 10 blocks
-		if ptm.ctime.Add(2*ss.GossipInterval).Before(now) || len(ptm.blocks) >= 10 {
-			if targets == nil {
-				targets = make(map[string]*targetMeta)
-			}
-			var maxBlk uint32
-			for blk := range ptm.blocks {
-				maxBlk = max(maxBlk, blk)
-			}
-			blocks := bitset.New(uint(maxBlk) + 1)
-			for blk := range ptm.blocks {
-				blocks.Set(uint(blk))
-			}
-			targets[target] = &targetMeta{Blocks: blocks}
-			delete(pending, target)
-
-			// broadcast 10 files at most
-			if len(targets) == 10 {
-				break
-			}
+// takePendingEvents packs pending targets into size-limited batches. A batch
+// that cannot fit the next entry flushes immediately; the last batch waits
+// until it contains a target older than 2 x GossipInterval, even if it happens
+// to be full, so young tails keep aggregating.
+// An entry too large for any batch flushes alone: the local tracker still gets
+// updated through the regular handler, and the send-time broadcaster drops it.
+func takePendingEvents(typ, srcAddr string, blockSize uint32, mu *sync.Mutex,
+	pending map[string]*pendingTargetMeta) []*metaInfo {
+	// Measure the fixed payload overhead (an empty event as template) and the per-event budget.
+	newMetaInfo := func() *metaInfo {
+		return &metaInfo{
+			SrcAddr:   srcAddr,
+			BlockSize: blockSize,
+			Targets:   make(map[string]*targetMeta),
 		}
 	}
-	return targets
+	base, err := json.Marshal(newMetaInfo())
+	if err != nil {
+		logger.Warnf("Failed to marshal empty meta info: %s", err)
+		return nil
+	}
+	budget := ss.UserEventBudget(typ)
+
+	mu.Lock()
+	defer mu.Unlock()
+	now := time.Now()
+
+	// Move one target out of pendingTargetMeta into one targetMeta in metaInfo
+	// of the given target.
+	takeOne := func(batch *metaInfo, target string) {
+		ptm := pending[target]
+		blocks := bitset.New(uint(ptm.maxBlk) + 1)
+		for blk := range ptm.blocks {
+			blocks.Set(uint(blk))
+		}
+		batch.Targets[target] = &targetMeta{Blocks: blocks}
+		delete(pending, target)
+	}
+
+	// Measure each target and isolate entries too large for any event: they
+	// flush alone so the local tracker still gets updated, and the send-time
+	// broadcaster drops them.
+	targets := make([]string, 0, len(pending))
+	sizes := make([]int, 0, len(pending))
+	var oversized []*metaInfo
+	for target, ptm := range pending {
+		if len(base)+ptm.entrySize > budget {
+			single := newMetaInfo()
+			takeOne(single, target)
+			oversized = append(oversized, single)
+			continue
+		}
+		targets = append(targets, target)
+		sizes = append(sizes, ptm.entrySize)
+	}
+
+	// Pack the normal entries by size. Non-last batches are full by construction
+	// and flush immediately; the last batch waits for an aged target even if it
+	// happens to fill the budget, else it stays pending to keep aggregating.
+	var batches []*metaInfo
+	first := 0
+	ends := ss.PackSizes(len(base), budget, sizes)
+	for i, end := range ends {
+		aged := false
+		for _, target := range targets[first:end] {
+			aged = aged || pending[target].ctime.Add(2*ss.GossipInterval).Before(now)
+		}
+		if i < len(ends)-1 || aged {
+			batch := newMetaInfo()
+			for _, target := range targets[first:end] {
+				takeOne(batch, target)
+			}
+			batches = append(batches, batch)
+		}
+		first = end
+	}
+	return append(batches, oversized...)
 }
 
 func (r *peerCache) scanPendingEvents() {
@@ -369,7 +423,7 @@ func (r *peerCache) scanPendingEvents() {
 	case <-r.announceReady:
 	}
 
-	scanFunc := func(ch chan<- *metaInfo, mu *sync.Mutex,
+	scanFunc := func(typ string, ch chan<- *metaInfo, mu *sync.Mutex,
 		pending map[string]*pendingTargetMeta) {
 		for {
 			select {
@@ -378,13 +432,10 @@ func (r *peerCache) scanPendingEvents() {
 			default:
 			}
 
-			targets := takePendingEvents(mu, pending)
-			if len(targets) > 0 {
-				info := &metaInfo{
-					SrcAddr:   r.config.localAddr,
-					BlockSize: r.config.blockSize,
-					Targets:   targets,
-				}
+			addr := r.config.localAddr
+			bs := r.config.blockSize
+			events := takePendingEvents(typ, addr, bs, mu, pending)
+			for _, info := range events {
 				select {
 				case ch <- info:
 				case <-r.stopCh:
@@ -396,9 +447,9 @@ func (r *peerCache) scanPendingEvents() {
 	}
 
 	// scan both pending announce and revoke messages
-	go scanFunc(r.announceCh, &r.announceMu, r.pendingAnnounce)
+	go scanFunc(announceEvent, r.announceCh, &r.announceMu, r.pendingAnnounce)
 	time.Sleep(ss.GossipInterval / 2)
-	go scanFunc(r.revokeCh, &r.revokeMu, r.pendingRevoke)
+	go scanFunc(revokeEvent, r.revokeCh, &r.revokeMu, r.pendingRevoke)
 }
 
 func addPendingEvents(mu *sync.Mutex, pending map[string]*pendingTargetMeta,
@@ -414,12 +465,18 @@ func addPendingEvents(mu *sync.Mutex, pending map[string]*pendingTargetMeta,
 	ptm, ok := pending[target]
 	if !ok {
 		ptm = &pendingTargetMeta{
-			blocks: make(map[uint32]struct{}),
-			ctime:  time.Now(),
+			blocks:    make(map[uint32]struct{}),
+			ctime:     time.Now(),
+			maxBlk:    nrblk,
+			entrySize: serfEventEntrySize(target, nrblk),
 		}
 		pending[target] = ptm
 	}
 	ptm.blocks[nrblk] = struct{}{}
+	if nrblk > ptm.maxBlk {
+		ptm.maxBlk = nrblk
+		ptm.entrySize = serfEventEntrySize(target, nrblk)
+	}
 }
 
 // announce `target` block `nrblk` to peers

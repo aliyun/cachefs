@@ -43,10 +43,36 @@ func UserEventSize(eventName string, payload []byte) int {
 	return len(eventName) + len(payload) + userEventEncodingOverhead
 }
 
-// userEventBudget returns the maximum application payload size that fits within
+// UserEventBudget returns the maximum application payload size that fits within
 // UserEventSizeLimit after accounting for the event name and encoding overhead.
-func userEventBudget(eventName string) int {
+func UserEventBudget(eventName string) int {
 	return UserEventSizeLimit - UserEventSize(eventName, nil)
+}
+
+// packFirstBatch greedily packs sizes into the first batch that fits within
+// budget on top of baseSize, reserving one separator byte between entries.
+// sizes must be non-empty. An entry that does not fit even alone forms a batch
+// of its own. It returns the number of entries in the batch.
+func packFirstBatch(baseSize, budget int, sizes []int) int {
+	end := 1
+	size := baseSize + sizes[0]
+	for end < len(sizes) && size+1+sizes[end] <= budget {
+		size += 1 + sizes[end]
+		end++
+	}
+	return end
+}
+
+// PackSizes partitions sizes into consecutive size-limited batches and returns
+// the exclusive end index of each batch.
+func PackSizes(baseSize, budget int, sizes []int) []int {
+	var ends []int
+	for first := 0; first < len(sizes); {
+		end := first + packFirstBatch(baseSize, budget, sizes[first:])
+		ends = append(ends, end)
+		first = end
+	}
+	return ends
 }
 
 type BroadcastOptions[T, E any] struct {
@@ -85,7 +111,7 @@ func (b *Broadcaster[T, E]) Broadcast(template T, entries ...E) error {
 	if b.closed.Load() {
 		return closedBroadcastError()
 	}
-	budget := userEventBudget(b.name)
+	budget := UserEventBudget(b.name)
 
 	// Close may run during a multi-batch broadcast, so check it before every send.
 	send := func(payload []byte) error {
@@ -159,13 +185,7 @@ func (b *Broadcaster[T, E]) Broadcast(template T, entries ...E) error {
 	var dropped error
 	sentAny := false
 	for first := 0; first < len(entries); {
-		// Greedily pack entries by their estimated sizes, reserving one byte per separator.
-		end := first + 1
-		estimate := len(base) + sizes[first]
-		for end < len(entries) && estimate+1+sizes[end] <= budget {
-			estimate += 1 + sizes[end]
-			end++
-		}
+		end := first + packFirstBatch(len(base), budget, sizes[first:])
 
 		// Estimates can be inaccurate. Build the actual payload and shrink the batch
 		// until it fits; an individually invalid or oversized entry is dropped below.
