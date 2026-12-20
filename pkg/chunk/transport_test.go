@@ -18,6 +18,7 @@ package chunk
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -25,11 +26,13 @@ import (
 	"sync"
 	"testing"
 
+	pb "github.com/aliyun/cachefs/pkg/rpc/cachefs"
 	"github.com/aliyun/cachefs/pkg/rpcsvc"
 	"github.com/aliyun/cachefs/pkg/transfer"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/willf/bitset"
 )
 
 func hasRDMADevices() bool {
@@ -423,7 +426,11 @@ func TestGetMetaDump(t *testing.T) {
 			dumpResult: nil,
 			localAddr:  "192.168.1.1:8080",
 			blockSize:  4194304,
-			want:       nil,
+			want: &metaInfo{
+				SrcAddr:   "192.168.1.1:8080",
+				BlockSize: 4194304,
+				Targets:   map[string]*targetMeta{},
+			},
 		},
 		{
 			name: "bcache dump returns valid metaInfo",
@@ -509,25 +516,50 @@ func TestGetMetaDump(t *testing.T) {
 			got := trans.getMetaDump()
 
 			// Verify result
-			if tt.want == nil {
-				assert.Nil(t, got)
-			} else {
-				assert.NotNil(t, got)
-				assert.Equal(t, tt.want.SrcAddr, got.SrcAddr)
-				assert.Equal(t, tt.want.BlockSize, got.BlockSize)
-				assert.Equal(t, len(tt.want.Targets), len(got.Targets))
-				for key, wantTarget := range tt.want.Targets {
-					gotTarget, ok := got.Targets[key]
-					assert.True(t, ok, "target %s should exist", key)
-					if wantTarget.Blocks == nil {
-						assert.Nil(t, gotTarget.Blocks)
-					} else {
-						assert.Equal(t, wantTarget.Blocks, gotTarget.Blocks)
-					}
+			assert.NotNil(t, got)
+			assert.Equal(t, tt.want.SrcAddr, got.SrcAddr)
+			assert.Equal(t, tt.want.BlockSize, got.BlockSize)
+			assert.Equal(t, len(tt.want.Targets), len(got.Targets))
+			for key, wantTarget := range tt.want.Targets {
+				gotTarget, ok := got.Targets[key]
+				assert.True(t, ok, "target %s should exist", key)
+				if wantTarget.Blocks == nil {
+					assert.Nil(t, gotTarget.Blocks)
+				} else {
+					assert.Equal(t, wantTarget.Blocks, gotTarget.Blocks)
 				}
 			}
 
 			mockBcache.AssertExpectations(t)
 		})
 	}
+}
+
+// Empty snapshots clear stale peer blocks on both sides of an exchange.
+func TestExchangeTracker(t *testing.T) {
+	newEmptyNode := func(addr string) (*transport, *peerCache) {
+		cfg := &remoteCacheConfig{localAddr: addr, blockSize: 4096}
+		r := &peerCache{
+			config:  cfg,
+			metaMap: make(map[string]map[uint32]map[string]struct{}),
+			peerMap: make(map[string]map[string]*bitset.BitSet),
+		}
+		return &transport{config: cfg, store: &store{bcache: &mcache{}, rcache: r}}, r
+	}
+	client, clientTracker := newEmptyNode("client:9000")
+	server, serverTracker := newEmptyNode("server:9000")
+	clientTracker.setPeerBlock("server:9000", "stale", 0)
+	serverTracker.setPeerBlock("client:9000", "stale", 0)
+
+	data, err := json.Marshal(client.getMetaDump())
+	require.NoError(t, err)
+	res, err := server.ExchangeTracker(context.Background(), &pb.ExchangeTrackerRequest{MetaInfo: data})
+	require.NoError(t, err)
+	assert.Empty(t, serverTracker.findCandidates("stale", 0, 0, false))
+	var info metaInfo
+	require.NoError(t, json.Unmarshal(res.GetMetaInfo(), &info))
+	assert.Equal(t, "server:9000", info.SrcAddr)
+	assert.Equal(t, uint32(4096), info.BlockSize)
+	clientTracker.reconcilePeer(&info)
+	assert.Empty(t, clientTracker.findCandidates("stale", 0, 0, false))
 }

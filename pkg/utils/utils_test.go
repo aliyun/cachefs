@@ -18,6 +18,7 @@
 package utils
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -29,6 +30,31 @@ import (
 
 	"github.com/stretchr/testify/assert"
 )
+
+func TestJSONStringSize(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{"empty", ""},
+		{"plain", "abc"},
+		{"escapes", "quote\" slash\\ \b\f\n\r\t"},
+		{"HTML", "<tag>&"},
+		{"control", "\x00\x01"},
+		{"unicode", "中文\u2028\u2029"},
+		{"invalid UTF-8", string([]byte{'a', 0xff, 'b'})},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			encoded, err := json.Marshal(tt.value)
+			if err != nil {
+				t.Errorf("marshal string: %v", err)
+				return
+			}
+			assert.Equal(t, len(encoded), JSONStringSize(tt.value))
+		})
+	}
+}
 
 func TestMin(t *testing.T) {
 	assertEqual(t, Min(1, 2), 1)

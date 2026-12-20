@@ -217,19 +217,21 @@ func (a *apiServer) LoadCache(ctx context.Context, req *pb.LoadCacheRequest) (*p
 		atomic.AddInt32(&a.cancelLoadFlight, 1)
 		defer atomic.AddInt32(&a.cancelLoadFlight, -1)
 		logger.Infof("API Server: Cancel preload, broadcast=%v", broadcast)
-		if broadcast {
-			if err := a.broadcastPreload([]string{}, false, false, true); err != nil {
-				return nil, err
-			}
-		}
 
+		var broadcastErr error
 		request := &loadReq{
 			cancel: true,
 		}
 		eno := a.fs.loadCache(request)
+		if broadcast {
+			broadcastErr = a.broadcastPreload([]string{}, false, false, true)
+		}
 		if eno != 0 {
 			logger.Warnf("API Server: Cancel preload failed: %s", eno)
 			return nil, eno
+		}
+		if broadcastErr != nil {
+			return nil, broadcastErr
 		}
 		return &pb.LoadCacheResponse{}, nil
 	}
@@ -250,10 +252,9 @@ func (a *apiServer) LoadCache(ctx context.Context, req *pb.LoadCacheRequest) (*p
 	}
 
 	// Broadcast to cluster if requested
+	var broadcastErr error
 	if broadcast {
-		if err := a.broadcastPreload(paths, loadAll, force, false); err != nil {
-			return nil, err
-		}
+		broadcastErr = a.broadcastPreload(paths, loadAll, force, false)
 	}
 
 	// Always perform local preload
@@ -283,20 +284,19 @@ func (a *apiServer) LoadCache(ctx context.Context, req *pb.LoadCacheRequest) (*p
 		return nil, eno
 	}
 
-	if background {
-		return &pb.LoadCacheResponse{}, nil
+	resp := &pb.LoadCacheResponse{}
+	if !background {
+		select {
+		case <-request.ctx.Done():
+			logger.Info("API Server: LoadCache cancelled")
+			return nil, errors.New("operation cancelled")
+		case <-done:
+		}
+		resp.LoadCount = count
+		resp.LoadBytes = bytes
 	}
-
-	select {
-	case <-request.ctx.Done():
-		logger.Info("API Server: LoadCache cancelled")
-		return nil, errors.New("operation cancelled")
-	case <-done:
-	}
-
-	resp := &pb.LoadCacheResponse{
-		LoadCount: count,
-		LoadBytes: bytes,
+	if broadcastErr != nil {
+		return nil, broadcastErr
 	}
 	return resp, nil
 }
@@ -314,7 +314,7 @@ func (a *apiServer) broadcastPreload(paths []string, loadAll, force, cancel bool
 	}
 	err := a.fs.broadCast(preloadEvent, info)
 	if err != nil {
-		return fmt.Errorf("broadcast preload failed: %s", err)
+		return fmt.Errorf("broadcast preload failed: %w", err)
 	}
 	if cancel {
 		logger.Info("Successfully broadcast preload cancellation request to cluster")

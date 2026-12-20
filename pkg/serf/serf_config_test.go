@@ -127,6 +127,7 @@ func TestSetupSerfConfig(t *testing.T) {
 
 	for _, tc := range tests {
 		result := setupSerfConfig(tc.conf, nil, nil, nil)
+		assert.Equal(t, UserEventSizeLimit, result.UserEventSizeLimit, tc.name)
 		assert.Equal(t, tc.expectTags, result.Tags, tc.name)
 	}
 }

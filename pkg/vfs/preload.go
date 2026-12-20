@@ -38,6 +38,11 @@ import (
 	"github.com/aliyun/cachefs/pkg/utils"
 )
 
+// remotePreloadLimit buffers peer requests while another preload is running,
+// allowing Serf fragments to wait instead of immediately getting EINPROGRESS.
+// Local requests keep the original unbuffered behavior.
+const remotePreloadLimit = 8
+
 var (
 	maxEntrySize = 20
 
@@ -112,6 +117,10 @@ type preloadState struct {
 	loadCh    chan *loadReq
 	loadWg    sync.WaitGroup
 
+	// remoteCh buffers peer preload requests while another preload is running,
+	// allowing Serf fragments to wait instead of immediately getting EINPROGRESS.
+	remoteCh chan *loadReq
+
 	// Per round stop signal, armed by resetStopWalk before every round and
 	// closed by the first worker that decides the round should stop.
 	stopWalkCh   chan struct{}
@@ -154,6 +163,7 @@ func (s *preloadState) stop() {
 	if !s.stopped {
 		close(s.stopCh)
 		s.stopped = true
+		s.clearRemoteCh()
 	}
 	s.Unlock()
 }
@@ -273,11 +283,11 @@ func (c *Cachefs) preloadFile(fi *fileInfo) {
 		state.blockScanned.Add(1)
 		if state.cancel.Load() {
 			state.stopWalking("preload cancelled")
-			return
+			break
 		}
 		if stop, reason := state.stopWalkDir(); stop {
 			state.stopWalking(reason)
-			return
+			break
 		}
 		if !state.shouldLoad(target, i) {
 			continue
@@ -340,18 +350,36 @@ func (c *Cachefs) preloadFile(fi *fileInfo) {
 	}
 }
 
+// clearRemoteCh discards queued peer preload requests.
+func (s *preloadState) clearRemoteCh() {
+	for {
+		select {
+		case <-s.remoteCh:
+		default:
+			return
+		}
+	}
+}
+
 // Trigger reload now, no need to wait for next timer trigger.
 func (c *Cachefs) loadCache(req *loadReq) syscall.Errno {
-	if c.preloadState == nil {
+	return c.submitLoad(req, false)
+}
+
+func (c *Cachefs) submitLoad(req *loadReq, remote bool) syscall.Errno {
+	state := c.preloadState
+	if state == nil {
 		return syscall.EAGAIN
 	}
-	if c.preloadState.stopped {
+	state.Lock()
+	defer state.Unlock()
+	if state.stopped {
 		return syscall.ENODEV
 	}
 
-	state := c.preloadState
 	// Handle cancel request first
 	if req != nil && req.cancel {
+		state.clearRemoteCh()
 		if state.curReq == nil {
 			logger.Info("No preload in progress, cancel request ignored")
 			return 0
@@ -367,12 +395,17 @@ func (c *Cachefs) loadCache(req *loadReq) syscall.Errno {
 	if req == nil {
 		return syscall.ENODATA
 	}
+
+	loadCh := state.loadCh
+	if remote {
+		loadCh = state.remoteCh
+	}
 	select {
-	case state.loadCh <- req:
+	case loadCh <- req:
+		return 0
 	default:
 		return syscall.EINPROGRESS
 	}
-	return 0
 }
 
 func (c *Cachefs) loadLoop(doLoad func(paths []string)) {
@@ -394,6 +427,9 @@ func (c *Cachefs) loadLoop(doLoad func(paths []string)) {
 
 	handleLoad := func(req *loadReq) {
 		logger.Debugf("Handle load request: %#v", req)
+		if req == nil || len(req.paths) == 0 {
+			return
+		}
 		state.curReq = req
 		state.cancel.Store(false)
 		defer func() {
@@ -479,6 +515,9 @@ func (c *Cachefs) loadLoop(doLoad func(paths []string)) {
 		// signal, so a round that stopped early never leaves the following ones
 		// unable to stop, and every round can report its own stop reason.
 		runRound := func(desc string) {
+			if state.cancel.Load() {
+				return
+			}
 			state.resetStopWalk()
 			before := snapshot()
 			doLoad(req.paths)
@@ -623,7 +662,7 @@ func (c *Cachefs) loadLoop(doLoad func(paths []string)) {
 	}
 	for {
 		var timerCh <-chan time.Time
-		if c.Conf.PreloadInterval > 0 {
+		if c.Conf.PreloadInterval > 0 && state.initReq != nil && len(state.initReq.paths) > 0 {
 			timer := time.NewTimer(time.Second * time.Duration(c.Conf.PreloadInterval))
 			timerCh = timer.C
 		}
@@ -632,17 +671,13 @@ func (c *Cachefs) loadLoop(doLoad func(paths []string)) {
 			logger.Info("Stop preload loop")
 			return
 		case req := <-state.loadCh:
-			if req == nil || len(req.paths) == 0 {
-				logger.Warn("Preload request has no paths")
-				continue
-			}
-			logger.Infof("Preload %s from source or peer, triggered by reload event", req)
+			logger.Infof("Preload %s from source or peer, triggered by local request", req)
+			handleLoad(req)
+		case req := <-state.remoteCh:
+			logger.Infof("Preload %s from source or peer, triggered by peer broadcast", req)
 			handleLoad(req)
 		case <-timerCh:
 			req := state.initReq
-			if req == nil || len(req.paths) == 0 {
-				continue
-			}
 			logger.Infof("Preload %s from source or peer, triggered by timer", req)
 			handleLoad(req)
 		}
@@ -660,6 +695,7 @@ func (c *Cachefs) preload(req *loadReq) {
 		fileCh:       make(chan *fileInfo, cfg.PreloadWorkers),
 		stopCh:       make(chan struct{}),
 		loadCh:       make(chan *loadReq),
+		remoteCh:     make(chan *loadReq, remotePreloadLimit),
 		initReq:      req,
 		loadWg:       sync.WaitGroup{},
 		blkTokens:    utils.NewToken(int(cfg.PrefetchWorkers)),
@@ -684,6 +720,9 @@ func (c *Cachefs) preload(req *loadReq) {
 
 	statErrs := 0
 	walkFunc := func(path string, d fs.DirEntry, err error) error {
+		if state.cancel.Load() {
+			return fs.SkipAll
+		}
 		var ctxDone <-chan struct{}
 		if state.curReq != nil && state.curReq.ctx != nil {
 			ctxDone = state.curReq.ctx.Done()

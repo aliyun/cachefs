@@ -159,7 +159,12 @@ func (su *SerfUser) WaitReady() {
 
 type serfService struct {
 	config      *SerfConfig
+	broadcastMu sync.RWMutex // Keep the cluster alive during a broadcast.
 	serfCluster *serf.Serf
+
+	splitsTotal prometheus.Counter
+	splits      *prometheus.CounterVec
+	dropsTotal  prometheus.Counter
 
 	// users of this serf service, a `SerfUser` has only one `Name`
 	userMu sync.RWMutex
@@ -186,7 +191,8 @@ type serfService struct {
 
 	joinTaskCh chan *joinTask
 
-	stopCh chan struct{}
+	stopCh   chan struct{}
+	stopOnce sync.Once
 }
 
 type joinResult struct {
@@ -226,6 +232,18 @@ func NewSerfService(conf *SerfConfig, reg prometheus.Registerer) SerfService {
 		eventChFull:   make(chan struct{}, EventWorkerCount),
 		joinTaskCh:    make(chan *joinTask, JoinWorkerCount),
 		stopCh:        make(chan struct{}),
+		splitsTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "serf_broadcast_splits_total",
+			Help: "Total number of broadcasts split into multiple events",
+		}),
+		splits: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "serf_broadcast_splits",
+			Help: "Number of broadcasts split into multiple events by event type",
+		}, []string{"event"}),
+		dropsTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "serf_broadcast_drops_total",
+			Help: "Total number of entries dropped from broadcasts because they are oversized or invalid",
+		}),
 	}
 	ss.InitMetrics(reg)
 	return ss
@@ -235,6 +253,7 @@ func (s *serfService) InitMetrics(reg prometheus.Registerer) {
 	if reg == nil {
 		return
 	}
+	reg.MustRegister(s.splitsTotal, s.splits, s.dropsTotal)
 	reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "peer_count",
 		Help: "Number of peer nodes in serf cluster",
@@ -242,6 +261,15 @@ func (s *serfService) InitMetrics(reg prometheus.Registerer) {
 		func() float64 {
 			return float64(s.GetMemberCount())
 		}))
+}
+
+func (s *serfService) recordSplit(event string) {
+	s.splitsTotal.Inc()
+	s.splits.WithLabelValues(event).Inc()
+}
+
+func (s *serfService) recordDrop() {
+	s.dropsTotal.Inc()
 }
 
 // Notify all serf users that serf service has been started.
@@ -298,7 +326,9 @@ func (s *serfService) Start() error {
 	//
 	// After calling this function, the configuration should no longer be used
 	// or modified by the caller.
+	s.broadcastMu.Lock()
 	s.serfCluster, err = serf.Create(conf)
+	s.broadcastMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("Create serf cluster: %s", err)
 	}
@@ -354,21 +384,37 @@ func (s *serfService) Start() error {
 	return nil
 }
 
-func (s *serfService) Stop() {
-	logger.Info("Stop serf service")
-	if s.stopCh != nil {
-		close(s.stopCh)
-		s.stopCh = nil
+func (s *serfService) isStopped() bool {
+	if s.stopCh == nil {
+		return true
 	}
-	if s.serfCluster != nil {
-		s.serfCluster.Leave()
-		s.serfCluster.Shutdown()
-		s.serfCluster = nil
+	select {
+	case <-s.stopCh:
+		return true
+	default:
+		return false
 	}
 }
 
+func (s *serfService) Stop() {
+	s.stopOnce.Do(func() {
+		s.broadcastMu.Lock()
+		defer s.broadcastMu.Unlock()
+		logger.Info("Stop serf service")
+		if s.stopCh != nil {
+			close(s.stopCh)
+		}
+		if s.serfCluster != nil {
+			s.serfCluster.Leave()
+			s.serfCluster.Shutdown()
+		}
+	})
+}
+
 func (s *serfService) BroadCast(name string, payload []byte) error {
-	if s.stopCh == nil {
+	s.broadcastMu.RLock()
+	defer s.broadcastMu.RUnlock()
+	if s.isStopped() {
 		return errors.New("serf service has been stopped")
 	}
 	if s.serfCluster == nil {
@@ -382,7 +428,9 @@ func (s *serfService) BroadCast(name string, payload []byte) error {
 		return fmt.Errorf("Serf user event \"%s\" not registered", name)
 	}
 
-	// TODO: check payload size and split if it's greater than serf.UserEventSizeLimit
+	if size := UserEventSize(name, payload); size > UserEventSizeLimit {
+		return fmt.Errorf("%w: event %q size %d exceeds %d", ErrBroadcastFailed, name, size, UserEventSizeLimit)
+	}
 	str := string(payload)
 	logger.Debugf("serf: broadcast %s - %s to cluster, payload size %d", name, str, len(payload))
 	return s.serfCluster.UserEvent(name, payload, true)
@@ -443,7 +491,7 @@ func (s *serfService) LocalAddr() string {
 }
 
 func (s *serfService) HashHit(key string) bool {
-	if s.stopCh == nil {
+	if s.isStopped() {
 		return false
 	}
 
@@ -467,7 +515,7 @@ func (s *serfService) HashHit(key string) bool {
 }
 
 func (s *serfService) GetHashOwner(key string) (string, string, error) {
-	if s.stopCh == nil || s.serfCluster == nil {
+	if s.isStopped() || s.serfCluster == nil {
 		return "", "", fmt.Errorf("serf service not started")
 	}
 	if !s.config.HashRing || s.hashring == nil {
@@ -492,7 +540,7 @@ func (s *serfService) GetHashOwner(key string) (string, string, error) {
 
 // get member list
 func (s *serfService) GetMembers(raw bool) []string {
-	if s.stopCh == nil {
+	if s.isStopped() {
 		return nil
 	}
 	if s.serfCluster == nil {
@@ -580,6 +628,9 @@ func (s *serfService) serveSerfEvents() {
 // performs the join work. The address may or may not include a port; if no port
 // is specified, the default serf bind port from config is appended.
 func (s *serfService) serfJoinOne(addr string) (int, error) {
+	if s.isStopped() {
+		return 0, errors.New("serf service has been stopped")
+	}
 	var serfAddr string
 	if strings.Contains(addr, ":") {
 		serfAddr = addr

@@ -21,7 +21,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -30,6 +32,7 @@ import (
 	"github.com/aliyun/cachefs/pkg/meta"
 	cachefsmeta "github.com/aliyun/cachefs/pkg/meta/cachefs"
 	"github.com/aliyun/cachefs/pkg/metric"
+	ss "github.com/aliyun/cachefs/pkg/serf"
 	pb "github.com/aliyun/cachefs/pkg/ttrpc/cachefs"
 	"github.com/aliyun/cachefs/pkg/vfs/apiclient"
 	"github.com/stretchr/testify/assert"
@@ -672,25 +675,117 @@ func TestApiServerClearCache_EmptyInodes(t *testing.T) {
 	assert.Equal(t, uint64(0), resp.ClearBytes)
 }
 
-func TestApiServerLoadCache_EmptyPaths(t *testing.T) {
-	tmpDir := t.TempDir()
-	socketPath := filepath.Join(tmpDir, "test.sock")
+func TestApiServerLoadCache(t *testing.T) {
+	t.Run("empty paths", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		socketPath := filepath.Join(tmpDir, "test.sock")
 
-	fs := &Cachefs{}
-	server, err := newApiServer(socketPath, fs, nil)
-	require.NoError(t, err)
-	defer server.stop()
+		fs := &Cachefs{}
+		server, err := newApiServer(socketPath, fs, nil)
+		require.NoError(t, err)
+		defer server.stop()
 
-	ctx := context.Background()
-	req := &pb.LoadCacheRequest{
-		Paths: []string{}, // Empty paths list
-	}
+		ctx := context.Background()
+		req := &pb.LoadCacheRequest{
+			Paths: []string{}, // Empty paths list
+		}
 
-	resp, err := server.LoadCache(ctx, req)
-	assert.NoError(t, err)
-	assert.NotNil(t, resp)
-	assert.Equal(t, uint64(0), resp.LoadCount)
-	assert.Equal(t, uint64(0), resp.LoadBytes)
+		resp, err := server.LoadCache(ctx, req)
+		assert.NoError(t, err)
+		assert.NotNil(t, resp)
+		assert.Equal(t, uint64(0), resp.LoadCount)
+		assert.Equal(t, uint64(0), resp.LoadBytes)
+	})
+
+	// A broadcast failure still runs local preload and returns the broadcast error.
+	t.Run("broadcast failure", func(t *testing.T) {
+		for _, background := range []bool{false, true} {
+			t.Run(fmt.Sprintf("background=%t", background), func(t *testing.T) {
+				state := &preloadState{loadCh: make(chan *loadReq, 1)}
+				fs := &Cachefs{serf: &MockSerfService{}, preloadState: state}
+				server, err := newApiServer(filepath.Join(t.TempDir(), "test.sock"), fs, nil)
+				require.NoError(t, err)
+				defer server.stop()
+
+				paths := []string{"/" + strings.Repeat("p", ss.UserEventSizeLimit)}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				result := make(chan error, 1)
+				go func() {
+					_, err := server.LoadCache(ctx, &pb.LoadCacheRequest{
+						Paths:      paths,
+						Background: background,
+						Broadcast:  true,
+					})
+					result <- err
+				}()
+				select {
+				case req := <-state.loadCh:
+					assert.Equal(t, paths, req.paths)
+					if !background {
+						require.NotNil(t, req.done)
+						select {
+						case err := <-result:
+							t.Errorf("returned before local preload completed: %v", err)
+							return
+						default:
+						}
+						close(req.done)
+					}
+				case <-ctx.Done():
+					t.Error("local preload was not submitted")
+					return
+				}
+				assert.ErrorIs(t, <-result, ss.ErrBroadcastFailed)
+
+				state.loadCh <- &loadReq{} // make the local operation fail as well
+				_, err = server.LoadCache(ctx, &pb.LoadCacheRequest{Paths: paths, Broadcast: true})
+				assert.ErrorIs(t, err, syscall.EINPROGRESS)
+			})
+		}
+	})
+
+	t.Run("cancel", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		socketPath := filepath.Join(tmpDir, "test.sock")
+
+		fs := &Cachefs{}
+		server, err := newApiServer(socketPath, fs, nil)
+		require.NoError(t, err)
+		defer server.stop()
+
+		ctx := context.Background()
+
+		// Test cancel with empty paths
+		// When preloadState is nil, it returns EAGAIN error
+		req := &pb.LoadCacheRequest{
+			Cancel: true,
+		}
+		_, err = server.LoadCache(ctx, req)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "resource temporarily unavailable")
+	})
+
+	t.Run("cancel with broadcast", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		socketPath := filepath.Join(tmpDir, "test.sock")
+
+		state := &preloadState{curReq: &loadReq{paths: []string{"/active"}}}
+		fs := &Cachefs{preloadState: state}
+		server, err := newApiServer(socketPath, fs, nil)
+		require.NoError(t, err)
+		defer server.stop()
+
+		ctx := context.Background()
+
+		// Broadcast failure must not prevent local cancellation.
+		_, err = server.LoadCache(ctx, &pb.LoadCacheRequest{
+			Cancel:    true,
+			Broadcast: true,
+		})
+		require.ErrorContains(t, err, "serf service not available")
+		assert.True(t, state.cancel.Load())
+	})
 }
 
 func TestApiServerSourceReady_NotSupported(t *testing.T) {
@@ -770,48 +865,6 @@ func TestApiServerMetricsInitialization(t *testing.T) {
 
 	// Check initial request counter
 	assert.Equal(t, uint32(0), server.requestCounter)
-}
-
-func TestApiServerLoadCacheCancel(t *testing.T) {
-	tmpDir := t.TempDir()
-	socketPath := filepath.Join(tmpDir, "test.sock")
-
-	fs := &Cachefs{}
-	server, err := newApiServer(socketPath, fs, nil)
-	require.NoError(t, err)
-	defer server.stop()
-
-	ctx := context.Background()
-
-	// Test cancel with empty paths
-	// When preloadState is nil, it returns EAGAIN error
-	req := &pb.LoadCacheRequest{
-		Cancel: true,
-	}
-	_, err = server.LoadCache(ctx, req)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "resource temporarily unavailable")
-}
-
-func TestApiServerLoadCacheCancelWithBroadcast(t *testing.T) {
-	tmpDir := t.TempDir()
-	socketPath := filepath.Join(tmpDir, "test.sock")
-
-	fs := &Cachefs{}
-	server, err := newApiServer(socketPath, fs, nil)
-	require.NoError(t, err)
-	defer server.stop()
-
-	ctx := context.Background()
-
-	// Test cancel with broadcast (should fail since serf is nil)
-	req := &pb.LoadCacheRequest{
-		Cancel:    true,
-		Broadcast: true,
-	}
-	_, err = server.LoadCache(ctx, req)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "serf service not available")
 }
 
 // partialMockCachefsStore embeds chunk.Store to obtain zero-value stubs
