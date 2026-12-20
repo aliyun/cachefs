@@ -24,6 +24,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -75,9 +76,55 @@ func TestUserEventBudget(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			budget := userEventBudget(tt.eventName)
+			budget := UserEventBudget(tt.eventName)
 			require.Equal(t, UserEventSizeLimit, UserEventSize(tt.eventName, make([]byte, budget)))
 			require.Equal(t, UserEventSizeLimit+1, UserEventSize(tt.eventName, make([]byte, budget+1)))
+		})
+	}
+}
+
+func TestPackFirstBatch(t *testing.T) {
+	tests := []struct {
+		name     string
+		baseSize int
+		budget   int
+		sizes    []int
+		want     int
+	}{
+		{"single fit", 10, 20, []int{5}, 1},
+		{"single oversized", 10, 20, []int{100}, 1},
+		{"exact fit with separator", 10, 20, []int{4, 5}, 2},
+		{"separator overflow", 10, 20, []int{4, 6}, 1},
+		{"stops at oversized entry", 10, 20, []int{4, 100, 5}, 1},
+		{"packs until full", 0, 10, []int{3, 3, 3, 3}, 2},
+		{"all fit", 0, 100, []int{1, 2, 3}, 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, packFirstBatch(tt.baseSize, tt.budget, tt.sizes))
+		})
+	}
+}
+
+func TestPackSizes(t *testing.T) {
+	tests := []struct {
+		name     string
+		baseSize int
+		budget   int
+		sizes    []int
+		want     []int
+	}{
+		{"empty", 10, 20, nil, nil},
+		{"single fit", 10, 20, []int{5}, []int{1}},
+		{"single oversized", 10, 20, []int{100}, []int{1}},
+		{"exact fit with separator", 10, 20, []int{4, 5}, []int{2}},
+		{"separator overflow", 10, 20, []int{4, 6}, []int{1, 2}},
+		{"oversized in middle", 10, 20, []int{4, 100, 5}, []int{1, 2, 3}},
+		{"multiple batches", 0, 10, []int{3, 3, 3, 3}, []int{2, 4}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, PackSizes(tt.baseSize, tt.budget, tt.sizes))
 		})
 	}
 }
