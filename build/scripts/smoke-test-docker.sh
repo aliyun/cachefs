@@ -85,6 +85,27 @@ wait_daemon()
 	done
 }
 
+# wait_log PATTERN FILE [TIMEOUT_SECONDS]: poll until grep finds PATTERN in FILE
+# or the timeout (default 15s) expires. Prints the matching line on success.
+# Returns 0 on match, 1 on timeout.
+wait_log()
+{
+	local pattern=$1
+	local file=$2
+	local timeout=${3:-15}
+	local deadline=$((SECONDS + timeout))
+	while :; do
+		if grep -q "$pattern" "$file" 2>/dev/null; then
+			grep "$pattern" "$file"
+			return 0
+		fi
+		if [ $SECONDS -ge $deadline ]; then
+			return 1
+		fi
+		sleep 0.1
+	done
+}
+
 ls_loop() {
 	while true; do
 		ls -l $1 > /dev/null 2>&1
@@ -1821,14 +1842,15 @@ integration_test()
 	pid="$pid $!"
 	wait_mount $peer_mnt
 
-	# Give periodic preload some time to run at least 2-3 rounds.  With a
-	# 512 MiB cache and a multi-GiB source, the cache fills quickly and
-	# eviction of hash-hit blocks is expected within the first round.
-	sleep 5
+	# The stop reason is only logged by the timer-triggered second round: the
+	# initial round runs with stopOnFull=true ("cache already full"), and the
+	# preload interval timer is re-armed after the first round finishes. With a
+	# 512 MiB cache and a multi-GiB source the first round's duration varies with
+	# source read speed, so poll for the log instead of racing a fixed sleep.
 	run_test "IT11: mem instance stop reason logged" 0 \
-		'grep "Preload stop walking dir: non-pinned hash-hit blocks being evicted" $main_log'
+		'wait_log "Preload stop walking dir: non-pinned hash-hit blocks being evicted" $main_log 20'
 	run_test "IT11: disk instance stop reason logged" 0 \
-		'grep "Preload stop walking dir: non-pinned hash-hit blocks being evicted" $peer_log'
+		'wait_log "Preload stop walking dir: non-pinned hash-hit blocks being evicted" $peer_log 20'
 	umount $mnt
 	umount $peer_mnt
 	kill $pid || true
