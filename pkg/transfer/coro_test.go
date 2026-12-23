@@ -25,6 +25,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/aliyun/cachefs/pkg/ratelimits"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -102,9 +103,8 @@ func TestNewCoroTransfer(t *testing.T) {
 		assert.NotNil(t, ct)
 
 		coroSvc := ct.(*coroTransfer)
-		assert.NotNil(t, coroSvc.upLimit)
-		assert.NotNil(t, coroSvc.downLimit)
-		assert.NotNil(t, coroSvc.totalLimit)
+		assert.Equal(t, ratelimits.Limits{UploadLimit: 1024 * 1024, DownloadLimit: 2048 * 1024, TotalLimit: 2048 * 1024},
+			coroSvc.SetRateLimits(ratelimits.Limits{UploadLimit: -1, DownloadLimit: -1, TotalLimit: -1}))
 
 		// Start and stop server
 		err = coroSvc.StartServer()
@@ -129,9 +129,7 @@ func TestNewCoroTransfer(t *testing.T) {
 		assert.NotNil(t, ct)
 
 		coroSvc := ct.(*coroTransfer)
-		assert.Nil(t, coroSvc.upLimit)
-		assert.Nil(t, coroSvc.downLimit)
-		assert.Nil(t, coroSvc.totalLimit)
+		assert.Equal(t, ratelimits.Limits{}, coroSvc.SetRateLimits(ratelimits.Limits{UploadLimit: -1, DownloadLimit: -1, TotalLimit: -1}))
 
 		// Start and stop server
 		err = coroSvc.StartServer()
@@ -608,16 +606,14 @@ func TestCoroTransfer_TotalLimit(t *testing.T) {
 	assert.NotNil(t, ct)
 
 	coroSvc := ct.(*coroTransfer)
-	assert.NotNil(t, coroSvc.totalLimit)
-
 	// Consume initial bucket capacity first (bucket starts full with capacity tokens)
 	// 1Mbps = 125,000 bytes/s
-	coroSvc.totalLimit.Wait(int64(125000))
+	coroSvc.total.Wait(int64(125000))
 
 	// Test that totalLimit bucket waits for tokens after initial capacity is consumed
 	start := time.Now()
 	want := int64(31250) // 1/4 of 125,000
-	coroSvc.totalLimit.Wait(want)
+	coroSvc.total.Wait(want)
 	duration := time.Since(start)
 
 	// Should take approximately 250ms for 31250 bytes at 125,000 bytes/sec (1Mbps)
@@ -627,6 +623,32 @@ func TestCoroTransfer_TotalLimit(t *testing.T) {
 
 	err = coroSvc.StopServer()
 	assert.NoError(t, err)
+}
+
+func TestCoroTransfer_SetRateLimits(t *testing.T) {
+	cfg := &TransferConfig{
+		Transport:     TCPTransport,
+		TransportIP:   "127.0.0.1",
+		BasePort:      7904,
+		PeerTimeout:   time.Second * 30,
+		UploadLimit:   1024 * 1024,
+		DownloadLimit: 2048 * 1024,
+		TotalLimit:    4096 * 1024,
+	}
+	ct, err := newCoroTransfer(cfg, nil)
+	assert.NoError(t, err)
+	svc := ct.(*coroTransfer)
+	defer func() { assert.NoError(t, svc.StopServer()) }()
+
+	// The configured limits are in effect, and a query reports them.
+	assert.Equal(t, ratelimits.Limits{UploadLimit: 1024 * 1024, DownloadLimit: 2048 * 1024, TotalLimit: 4096 * 1024},
+		svc.SetRateLimits(ratelimits.Limits{UploadLimit: -1, DownloadLimit: -1, TotalLimit: -1}))
+
+	// Each field reaches its own limiter: upload removed, download set, total kept.
+	limits := svc.SetRateLimits(ratelimits.Limits{UploadLimit: 0, DownloadLimit: 8192 * 1024, TotalLimit: -1})
+	assert.Equal(t, ratelimits.Limits{UploadLimit: 0, DownloadLimit: 8192 * 1024, TotalLimit: 4096 * 1024}, limits)
+	// A later query reports the same limits.
+	assert.Equal(t, limits, svc.SetRateLimits(ratelimits.Limits{UploadLimit: -1, DownloadLimit: -1, TotalLimit: -1}))
 }
 
 func baseCoroConfig() *TransferConfig {

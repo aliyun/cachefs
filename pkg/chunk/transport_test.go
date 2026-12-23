@@ -26,6 +26,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/aliyun/cachefs/pkg/ratelimits"
 	pb "github.com/aliyun/cachefs/pkg/rpc/cachefs"
 	"github.com/aliyun/cachefs/pkg/rpcsvc"
 	"github.com/aliyun/cachefs/pkg/transfer"
@@ -243,6 +244,9 @@ func (m *mockTransferService) Download(_ context.Context, addr string, svcID uin
 	return nil
 }
 func (m *mockTransferService) EvictPeer(_ []string) int { return 0 }
+func (m *mockTransferService) SetRateLimits(_ ratelimits.Limits) ratelimits.Limits {
+	return ratelimits.Limits{}
+}
 
 func TestNewTransportCreatesDualTCP(t *testing.T) {
 	origFactory := newTransferService

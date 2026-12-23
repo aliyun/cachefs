@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/aliyun/cachefs/pkg/ratelimits"
 	"github.com/aliyun/cachefs/pkg/utils"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -42,6 +43,12 @@ type TransferService interface {
 	TransferServer
 	TransferClient
 	PeerEvictor
+
+	// SetRateLimits updates the bandwidth limits in bytes per second and returns
+	// the limits in effect after the call. As a request, a negative field keeps
+	// its current limit, zero removes it, and a positive value sets it, so a
+	// request with all fields negative only queries the limits.
+	SetRateLimits(limits ratelimits.Limits) ratelimits.Limits
 }
 
 // A transfer server receives requests from clients and upload data to them.

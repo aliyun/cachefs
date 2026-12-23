@@ -30,8 +30,8 @@ import (
 	"unsafe"
 
 	coro "github.com/aliyun/cachefs/pkg/coro"
+	"github.com/aliyun/cachefs/pkg/ratelimits"
 	"github.com/aliyun/cachefs/pkg/utils"
-	"github.com/juju/ratelimit"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -91,9 +91,12 @@ type coroTransfer struct {
 	buffersMu sync.Mutex
 	buffers   map[RequestID]*transferBuffer
 
-	upLimit    *ratelimit.Bucket
-	downLimit  *ratelimit.Bucket
-	totalLimit *ratelimit.Bucket
+	// limitsMu serializes SetRateLimits so one call reads and returns a
+	// consistent triple; the data path reads the limiters without it.
+	limitsMu sync.Mutex
+	upload   ratelimits.Limiter
+	download ratelimits.Limiter
+	total    ratelimits.Limiter
 }
 
 // resolveTransportLimit picks the transport bandwidth limit based on the number
@@ -136,18 +139,22 @@ func newCoroTransfer(cfg *TransferConfig, reg prometheus.Registerer) (TransferSe
 	initMetrics(reg)
 
 	coroSvc.nics = sortedNics(coroSvc.nics)
-	if limit := resolveTransportLimit(cfg, len(coroSvc.nics)); limit > 0 {
-		logger.Infof("Total transport bandwidth limit %d Mbps (%d transport NIC: %v)", limit/MbtoB, len(coroSvc.nics), coroSvc.nics)
-		coroSvc.totalLimit = ratelimit.NewBucketWithRate(float64(limit), limit)
+	totalLimit := resolveTransportLimit(cfg, len(coroSvc.nics))
+	if totalLimit > 0 {
+		logger.Infof("Total transport bandwidth limit %d Mbps (%d transport NIC: %v)",
+			totalLimit/MbtoB, len(coroSvc.nics), coroSvc.nics)
 	}
 	if limit := cfg.DownloadLimit; limit > 0 {
 		logger.Infof("Download bandwidth limit %d Mbps", limit/MbtoB)
-		coroSvc.downLimit = ratelimit.NewBucketWithRate(float64(limit), limit)
 	}
 	if limit := cfg.UploadLimit; limit > 0 {
 		logger.Infof("Upload bandwidth limit %d Mbps", limit/MbtoB)
-		coroSvc.upLimit = ratelimit.NewBucketWithRate(float64(limit), limit)
 	}
+	coroSvc.SetRateLimits(ratelimits.Limits{
+		UploadLimit:   cfg.UploadLimit,
+		DownloadLimit: cfg.DownloadLimit,
+		TotalLimit:    totalLimit,
+	})
 
 	// require positive values; connect retry allows 0 (no retry).
 	coroSvc.rdmaMaxBuffer = utils.GetEnvInt("RDMA_MAX_BUFFER_COUNT", cfg.RdmaBufCount+2, 1)
@@ -539,11 +546,18 @@ func (ct *coroTransfer) downloadWithRetry(addr string, want int64, loadFn func(p
 
 // waitLimits blocks until the download and total rate limiters grant want bytes.
 func (ct *coroTransfer) waitLimits(want int64) {
-	if ct.downLimit != nil {
-		ct.downLimit.Wait(want)
-	}
-	if ct.totalLimit != nil {
-		ct.totalLimit.Wait(want)
+	ct.download.Wait(want)
+	ct.total.Wait(want)
+}
+
+// SetRateLimits implements TransferService.
+func (ct *coroTransfer) SetRateLimits(limits ratelimits.Limits) ratelimits.Limits {
+	ct.limitsMu.Lock()
+	defer ct.limitsMu.Unlock()
+	return ratelimits.Limits{
+		UploadLimit:   ct.upload.Set(limits.UploadLimit),
+		DownloadLimit: ct.download.Set(limits.DownloadLimit),
+		TotalLimit:    ct.total.Set(limits.TotalLimit),
 	}
 }
 
@@ -685,12 +699,8 @@ func load_service(ctx unsafe.Pointer, svc_id C.uint32_t, req_id C.uint64_t) {
 	}
 
 	want := int64(len(buf.data))
-	if coroSvc.upLimit != nil {
-		coroSvc.upLimit.Wait(want)
-	}
-	if coroSvc.totalLimit != nil {
-		coroSvc.totalLimit.Wait(want)
-	}
+	coroSvc.upload.Wait(want)
+	coroSvc.total.Wait(want)
 
 	promise := coro.ResponseMsg(ctx, buf.data)
 
