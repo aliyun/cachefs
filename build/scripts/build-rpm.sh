@@ -62,6 +62,21 @@ install -m 0644 $srcroot/NOTICE %{buildroot}/usr/share/licenses/cachefs/NOTICE
 /usr/share/licenses/cachefs/NOTICE
 
 %changelog
+* Thu Dec 24 2026 Eryu Guan <eguan@linux.alibaba.com> - v1.2
+- build: support build without RDMA support (#15)
+- transfer: support updating bandwidth limits at runtime (#15)
+- smoke: poll for IT11 preload stop log instead of fixed sleep (#15)
+- chunk: flush pending Serf events in size-packed batches (#15)
+- cachefs: prevent oversized Serf events from blocking broadcasts (#15)
+- chunk: remove unused Prepare and Commit from daemon (#15)
+- rpcsvc: optionally listen on loopback for local access (#15)
+- utils: add NUMA memory policy support for block pool allocations (#15)
+- chunk: move block pool config to StoreConfig for daemon and fuse-layer modes (#15)
+- coro_rpc: disable Clang autolink for cgo compatibility (#15)
+- metric: register block pool metrics in SetupBlockPool (#15)
+- utils: support get token with context (#14)
+- ylt: update to the cachefs branch (#13)
+
 * Wed Nov 25 2026 Eryu Guan <eguan@linux.alibaba.com> - v1.1
 - coro_rpc: use global client pools to reduce RDMA buffer usage (#11)
 - cmd: preserve process environment by dropping gspt (#10)
