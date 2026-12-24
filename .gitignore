@@ -10,6 +10,7 @@
 dist/
 coro_rpc_lib/build
 coro_rpc_lib/libcoro_rpc.a
+coro_rpc_lib/.config_stamp
 
 # Test coverage artifacts, from "make test" and from the smoke test
 /cov-*.out

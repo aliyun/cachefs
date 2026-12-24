@@ -46,7 +46,28 @@ CORO_RPC_OUT_LIB := $(CORO_RPC_DIR)/libcoro_rpc.a
 CORO_RPC_BUILD := $(CORO_RPC_DIR)/build
 CORO_RPC_FLAGS ?=
 
-$(CORO_RPC_OUT_LIB): $(CORO_RPC_SRC)
+# RDMA support is enabled by default. RDMA_ENABLED=OFF builds a TCP-only
+# binary that does not need libibverbs; requesting RDMA then fails at runtime.
+RDMA_ENABLED ?= ON
+GO_BUILD_TAGS :=
+ifneq ($(RDMA_ENABLED), ON)
+GO_BUILD_TAGS += nordma
+endif
+ifneq ($(GO_BUILD_TAGS),)
+GO_TAGS_FLAG := -tags "$(strip $(GO_BUILD_TAGS))"
+endif
+# Go's build cache does not key the native archive by content, and the archive
+# target below only tracks sources, so record the build config to rebuild it
+# when RDMA_ENABLED changes.
+STAMP := $(CORO_RPC_DIR)/.config_stamp
+
+FORCE:
+
+$(STAMP): FORCE
+	@echo "RDMA=$(RDMA_ENABLED) TYPE=Release" | cmp -s - $@ || \
+		echo "RDMA=$(RDMA_ENABLED) TYPE=Release" > $@
+
+$(CORO_RPC_OUT_LIB): $(STAMP) $(CORO_RPC_SRC)
 	@echo "==> Rebuilding coro_rpc_lib..."
 	@rm -rf $(CORO_RPC_BUILD)
 	@mkdir -p $(CORO_RPC_BUILD)
@@ -54,20 +75,20 @@ $(CORO_RPC_OUT_LIB): $(CORO_RPC_SRC)
 		echo "-- Enable Alibaba Cloud Compiler"; \
 		export CXX=/opt/alibaba-cloud-compiler/bin/clang++; \
 	fi; \
-	cd $(CORO_RPC_BUILD) && cmake .. $(CORO_RPC_FLAGS) -DENABLE_RDMA=ON -DCMAKE_BUILD_TYPE=Release && make -j$$(nproc)
+	cd $(CORO_RPC_BUILD) && cmake .. $(CORO_RPC_FLAGS) -DENABLE_RDMA=$(RDMA_ENABLED) -DCMAKE_BUILD_TYPE=Release && make -j$$(nproc)
 	cp $(CORO_RPC_BUILD)/libcoro_rpc.a $@
 
 cachefs: $(COMMON_DEPS) $(CORO_RPC_OUT_LIB)
-	go build $(EXTRA_FLAGS) -ldflags="$(LDFLAGS)" -o cachefs .
+	go build $(GO_TAGS_FLAG) $(EXTRA_FLAGS) -ldflags="$(LDFLAGS)" -o cachefs .
 
 test:
-	go test -v -count=1 -cover -coverprofile=cov-cachefs1.out ./pkg/... ./cmd/... ./build/src/treesum
+	go test $(GO_TAGS_FLAG) -v -count=1 -cover -coverprofile=cov-cachefs1.out ./pkg/... ./cmd/... ./build/src/treesum
 	go tool cover -func=cov-cachefs1.out -o coverage-result.txt
 
 # Run cachefs Go benchmarks.
 BENCH_TIME ?= 1s
 benchmark:
-	go test -run='^$$' -bench=. -benchmem -benchtime=$(BENCH_TIME) -timeout=5m ./pkg/... ./cmd/...
+	go test $(GO_TAGS_FLAG) -run='^$$' -bench=. -benchmem -benchtime=$(BENCH_TIME) -timeout=5m ./pkg/... ./cmd/...
 
 build.docker:
 	BINARY_ONLY=1 ./build/scripts/build-docker-image.sh
@@ -76,7 +97,7 @@ smoke.docker:
 	./build/scripts/smoke-test-docker.sh
 
 vet:
-	go vet ./pkg/... ./cmd/... ./build/src/treesum
+	go vet $(GO_TAGS_FLAG) ./pkg/... ./cmd/... ./build/src/treesum
 
 fmt:
 	goimports -w -d ./pkg ./cmd ./build/src/treesum
@@ -97,6 +118,6 @@ protoc:
 	./build/scripts/protoc.sh
 
 clean:
-	rm -rf $(CORO_RPC_BUILD) $(CORO_RPC_OUT_LIB) cachefs
+	rm -rf $(CORO_RPC_BUILD) $(CORO_RPC_OUT_LIB) $(STAMP) cachefs
 
-.PHONY: protoc cachefs clean test benchmark fmt fmt.check build-image build.docker merge-image build-rpm
+.PHONY: protoc cachefs clean test benchmark vet fmt fmt.check build-image build.docker merge-image build-rpm FORCE
