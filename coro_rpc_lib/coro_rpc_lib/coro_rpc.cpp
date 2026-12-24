@@ -87,6 +87,7 @@ void *start_rpc_server(char *addr, server_config conf) {
   auto server = std::make_unique<coro_rpc::coro_rpc_server>(
       conf.parallel, addr, std::chrono::seconds(600));
   server->register_handler<ylt_load_service>();
+#ifdef YLT_ENABLE_IBV
   if (conf.enable_ib) {
     coro_io::ib_socket_t::config_t ib_conf{};
     if (conf.min_recv_buf_count != 0)
@@ -111,6 +112,12 @@ void *start_rpc_server(char *addr, server_config conf) {
 
     server->init_ibv(ib_conf);
   }
+#else
+  if (conf.enable_ib) {
+    ELOG_ERROR << "RDMA is not enabled at compile time";
+    return nullptr;
+  }
+#endif // YLT_ENABLE_IBV
 
   auto res = server->async_start();
   if (res.hasResult()) {
@@ -129,6 +136,7 @@ void stop_rpc_server(void *server) {
   }
 }
 
+#ifdef YLT_ENABLE_IBV
 void config_buffer_pool(pool_config conf) {
   coro_io::ib_buffer_pool_t::config_t pool_conf{};
   if (conf.buffer_size != 0) {
@@ -141,12 +149,16 @@ void config_buffer_pool(pool_config conf) {
 
   coro_io::get_global_ib_device({.buffer_pool_config = pool_conf});
 }
+#else
+void config_buffer_pool(pool_config conf) {}
+#endif // YLT_ENABLE_IBV
 
 // rpc client
 void *create_client_pool(char *addr, client_config conf) {
   std::vector<std::string_view> hosts{std::string_view(addr)};
   coro_io::client_pool<coro_rpc::coro_rpc_client>::pool_config pool_conf{};
   pool_conf.max_connection_life_time = std::chrono::seconds(3600);
+#ifdef YLT_ENABLE_IBV
   if (conf.enable_ib) {
     coro_io::ib_socket_t::config_t ib_conf{};
     if (conf.min_recv_buf_count != 0)
@@ -171,6 +183,12 @@ void *create_client_pool(char *addr, client_config conf) {
 
     pool_conf.client_config.socket_config = ib_conf;
   }
+#else
+  if (conf.enable_ib) {
+    ELOG_ERROR << "RDMA is not enabled at compile time";
+    return nullptr;
+  }
+#endif // YLT_ENABLE_IBV
 
   pool_conf.client_config.connect_timeout_duration =
       std::chrono::seconds{conf.connect_timeout_sec};
@@ -278,6 +296,7 @@ rpc_result load(void *pool, load_request req_info, char *dest, uint64_t dest_len
   return ret;
 }
 
+#ifdef YLT_ENABLE_IBV
 uint64_t global_memory_usage() {
   return coro_io::ib_buffer_pool_t::global_memory_usage();
 }
@@ -299,6 +318,11 @@ char *get_all_rdma_devs() {
   all_dev_name.pop_back();
   return create_copy_cstr(all_dev_name);
 }
+#else
+uint64_t global_memory_usage() { return 0; }
+uint64_t global_history_max_memory_usage() { return 0; }
+char *get_all_rdma_devs() { return nullptr; }
+#endif // YLT_ENABLE_IBV
 
 // log
 void init_rpc_log(char *log_filename, int log_level, uint64_t max_file_size,

@@ -2434,6 +2434,16 @@ regression_test
 #
 run_test "check_safe_cachefs_long_opts" 0 check_safe_cachefs_long_opts
 
+#
+# TCP-only build: no RDMA support and no libibverbs dependency. Run last: it
+# leaves a TCP-only archive and binary behind, and also checks that the config
+# stamp rebuilds the archive without a clean.
+#
+run_test "build_nordma" 0 RDMA_ENABLED=OFF CORO_RPC_FLAGS="-DENABLE_TEST=ON" make cachefs
+run_test "coro_rpc_test_nordma" 0 ./coro_rpc_lib/build/test_rpc_lib
+run_test "coro_nordma_no_verbs" 0 '! nm -u coro_rpc_lib/libcoro_rpc.a | grep -q ibv_'
+run_test "cachefs_nordma_no_verbs" 0 '! readelf -d cachefs | grep -q libibverbs'
+
 run_test "textfmt IT covdata" 0 go tool covdata textfmt -i=$gocover_dir -o=cov-cachefs2.out
 
 gocovmerge cov-cachefs1.out cov-cachefs2.out > merged-coverage.out

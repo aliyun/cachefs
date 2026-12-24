@@ -122,6 +122,28 @@ TEST_CASE("test invalid device name") {
   CHECK(pool == nullptr);
 }
 
+#ifndef YLT_ENABLE_IBV
+TEST_CASE("test disabled RDMA") {
+  CHECK(get_all_rdma_devs() == nullptr);
+  CHECK(global_memory_usage() == 0);
+  CHECK(global_history_max_memory_usage() == 0);
+
+  std::string addr = "127.0.0.1:8804";
+  server_config conf{};
+  conf.parallel = 2;
+  conf.enable_ib = true;
+  auto server = start_rpc_server(addr.data(), conf);
+  CHECK(server == nullptr);
+
+  client_config client_conf{};
+  client_conf.connect_timeout_sec = 2;
+  client_conf.req_timeout_sec = 30;
+  client_conf.enable_ib = true;
+  auto pool = create_client_pool(addr.data(), client_conf);
+  CHECK(pool == nullptr);
+}
+#endif
+
 TEST_CASE("test connect timeout") {
   std::string addr = "0.0.0.0:8804";
   auto server = start_rpc_server(addr.data(), server_config{2});

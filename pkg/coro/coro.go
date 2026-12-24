@@ -19,7 +19,8 @@ package coro
 /*
 #cgo CXXFLAGS: -std=c++20
 #cgo CFLAGS: -I../../coro_rpc_lib/coro_rpc_lib
-#cgo LDFLAGS: -L../../coro_rpc_lib/ -lcoro_rpc -lm -static-libstdc++ -static-libgcc -libverbs
+#cgo LDFLAGS: -L../../coro_rpc_lib/ -lcoro_rpc -lm -static-libstdc++ -static-libgcc
+#cgo !nordma LDFLAGS: -libverbs
 #include "coro_rpc.h"
 #include <stdlib.h>
 #include <stdint.h>
